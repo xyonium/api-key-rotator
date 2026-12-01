@@ -9,7 +9,7 @@ import (
 
 func TestLoadConfig_defaults(t *testing.T) {
 	t.Setenv("FIRECRAWL_API_KEYS", "fc-a, fc-b ,, fc-c")
-	for _, k := range []string{"UPSTREAM", "PORT", "HOST", "MAX_PASSES", "MAX_BODY_BYTES", "PROXY_BASE_URL", "UPSTREAM_PROXY", "LOG_LEVEL", "CREDIT_RESET_DAY", "LOW_CREDIT_THRESHOLD", "STOP_CREDIT_THRESHOLD", "CREDIT_REFRESH_INTERVAL", "CREDIT_DISABLE_MAX_SEC", "TAVILY_API_KEYS", "TAVILY_UPSTREAM", "TAVILY_ROUTE_PREFIX", "TAVILY_LOW_CREDIT_THRESHOLD", "TAVILY_STOP_CREDIT_THRESHOLD", "APIFY_API_KEYS", "APIFY_UPSTREAM", "APIFY_ROUTE_PREFIX", "APIFY_TIMEOUT_SEC", "APIFY_FREE_CREDIT_USD", "APIFY_LOW_CREDIT_USD", "APIFY_STOP_CREDIT_USD", "EXA_API_KEYS", "EXA_UPSTREAM", "EXA_ROUTE_PREFIX", "EXA_BUDGET_USD", "EXA_LOW_CREDIT_USD", "EXA_STOP_CREDIT_USD", "FIRECRAWL_MAX_CONCURRENT_PER_KEY", "FIRECRAWL_CONCURRENCY_SATURATION", "FIRECRAWL_CONCURRENCY_QUEUE_MS", "FIRECRAWL_403_RETRIES",
+	for _, k := range []string{"UPSTREAM", "PORT", "HOST", "MAX_PASSES", "MAX_BODY_BYTES", "PROXY_BASE_URL", "UPSTREAM_PROXY", "LOG_LEVEL", "CREDIT_RESET_DAY", "LOW_CREDIT_THRESHOLD", "STOP_CREDIT_THRESHOLD", "CREDIT_REFRESH_INTERVAL", "CREDIT_DISABLE_MAX_SEC", "CREDIT_DISABLE_RECHECK_SEC", "CREDIT_RESET_UTC_OFFSET_HOURS", "TAVILY_API_KEYS", "TAVILY_UPSTREAM", "TAVILY_ROUTE_PREFIX", "TAVILY_LOW_CREDIT_THRESHOLD", "TAVILY_STOP_CREDIT_THRESHOLD", "APIFY_API_KEYS", "APIFY_UPSTREAM", "APIFY_ROUTE_PREFIX", "APIFY_TIMEOUT_SEC", "APIFY_FREE_CREDIT_USD", "APIFY_LOW_CREDIT_USD", "APIFY_STOP_CREDIT_USD", "EXA_API_KEYS", "EXA_UPSTREAM", "EXA_ROUTE_PREFIX", "EXA_BUDGET_USD", "EXA_LOW_CREDIT_USD", "EXA_STOP_CREDIT_USD", "FIRECRAWL_MAX_CONCURRENT_PER_KEY", "FIRECRAWL_CONCURRENCY_SATURATION", "FIRECRAWL_CONCURRENCY_QUEUE_MS", "FIRECRAWL_403_RETRIES",
 		"FMP_API_KEYS", "FMP_UPSTREAM", "FMP_ROUTE_PREFIX", "FMP_DAILY_BUDGET", "FMP_LOW_CREDIT", "FMP_STOP_CREDIT",
 		"ALPHAVANTAGE_API_KEYS", "ALPHAVANTAGE_UPSTREAM", "ALPHAVANTAGE_ROUTE_PREFIX", "ALPHAVANTAGE_DAILY_BUDGET", "ALPHAVANTAGE_LOW_CREDIT", "ALPHAVANTAGE_STOP_CREDIT",
 		"MARKETAUX_API_KEYS", "MARKETAUX_UPSTREAM", "MARKETAUX_ROUTE_PREFIX", "MARKETAUX_DAILY_BUDGET", "MARKETAUX_LOW_CREDIT", "MARKETAUX_STOP_CREDIT"} {
@@ -32,8 +32,11 @@ func TestLoadConfig_defaults(t *testing.T) {
 		LowCreditThreshold:             10,
 		StopCreditThreshold:            2,
 		CreditRefreshSec:               300,
-		CreditDisableMaxSec:            3600,
-		CreditDisableMax:               time.Hour,
+		CreditResetUTCOffset:           -12,
+		CreditDisableMaxSec:            7200,
+		CreditDisableMax:               2 * time.Hour,
+		CreditRecheckBaseSec:           900,
+		CreditRecheckBase:              15 * time.Minute,
 		FirecrawlMaxConcurrentPerKey:   1,
 		FirecrawlConcurrencySaturation: "queue",
 		FirecrawlConcurrencyQueueMs:    15000,
@@ -194,17 +197,42 @@ func TestLoadConfig_creditResetDayValidation(t *testing.T) {
 func TestFallbackReset(t *testing.T) {
 	// resetDay 15, on July 13 2026 -> next July 15 2026 00:00 UTC
 	now := time.Date(2026, 7, 13, 10, 0, 0, 0, time.UTC)
-	got := fallbackReset(now, 15)
+	got := fallbackReset(now, 15, 0)
 	want := time.Date(2026, 7, 15, 0, 0, 0, 0, time.UTC)
 	if !got.Equal(want) {
 		t.Fatalf("fallbackReset = %v, want %v", got, want)
 	}
 	// on July 15 after midnight -> rolls to next month (Aug 15)
 	now = time.Date(2026, 7, 15, 1, 0, 0, 0, time.UTC)
-	got = fallbackReset(now, 15)
+	got = fallbackReset(now, 15, 0)
 	want = time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC)
 	if !got.Equal(want) {
 		t.Fatalf("fallbackReset roll = %v, want %v", got, want)
+	}
+}
+
+// Tavily does not roll its monthly counters over at 00:00 UTC: on 2026-12-01
+// the pool was re-enabled at 00:00:02Z and still got 432 at 01:12:59Z. A
+// negative offset moves the guessed boundary LATER, so "the reset already
+// happened, come back next month" cannot be concluded before the whole planet
+// has entered the new day.
+func TestFallbackReset_TimezoneOffset(t *testing.T) {
+	// 01:12:59Z on Dec 1 is still Nov 30 in UTC-12 (13:12:59 local), so the
+	// reset is Dec 1 00:00 -12 == Dec 1 12:00Z, ~11h out, NOT Jan 1.
+	now := time.Date(2026, 12, 1, 1, 12, 59, 0, time.UTC)
+	got := fallbackReset(now, 1, -12)
+	want := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("offset -12 = %v, want %v (Dec 1 12:00Z, not Jan 1)", got, want)
+	}
+	// The legacy UTC assumption is exactly what produced the month-long lock.
+	if legacy := fallbackReset(now, 1, 0); !legacy.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("offset 0 = %v, want the 2027-01-01 month lock it reproduces", legacy)
+	}
+	// After the whole planet has entered Dec 1 (12:00Z), the next reset IS Jan.
+	after := time.Date(2026, 12, 1, 12, 0, 1, 0, time.UTC)
+	if got := fallbackReset(after, 1, -12); !got.Equal(time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)) {
+		t.Fatalf("post-rollover = %v, want 2027-01-01T12:00Z", got)
 	}
 }
 

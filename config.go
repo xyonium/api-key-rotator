@@ -22,8 +22,18 @@ type Config struct {
 	UpstreamProxy string
 	LogLevel      string
 	CreditResetDay      int   // fallback reset day-of-month when /v2/team/credit-usage is unreachable; 1-31
-	CreditDisableMaxSec int           // cap on a GUESSED (fallback) disable window; 0 = legacy (until the guessed reset day)
-	CreditDisableMax    time.Duration // CreditDisableMaxSec as a Duration, propagated to every Profile
+	// CreditResetUTCOffset is the timezone (hours from UTC) in which
+	// CREDIT_RESET_DAY's midnight is evaluated. Tavily's monthly counters do NOT
+	// roll over at 00:00 UTC: on 2026-12-01 the pool was re-enabled at
+	// 00:00:02Z and still rejected at 01:12:59Z. Default -12 = the last
+	// timezone on Earth to enter the new day, so "the month has rolled over" is
+	// only assumed once it has rolled over EVERYWHERE. Being late is cheap (a
+	// capped re-probe); being early is what locked 4 keys for a month.
+	CreditResetUTCOffset int
+	CreditDisableMaxSec  int           // ceiling on a GUESSED (fallback) disable window; 0 = legacy (until the guessed reset day)
+	CreditDisableMax     time.Duration // CreditDisableMaxSec as a Duration, propagated to every Profile
+	CreditRecheckBaseSec int           // first re-probe delay for a guessed reset; doubles per consecutive exhaustion
+	CreditRecheckBase    time.Duration // CreditRecheckBaseSec as a Duration, propagated to every Profile
 	LowCreditThreshold  int64 // a measured key at/below this gets refreshed more often; selection is credit-maximizing so a below-low key only serves when it is the richest usable one (default 10)
 	StopCreditThreshold int64 // hard floor: a key below this never serves; 503 when every key is below it (default 2)
 	CreditRefreshSec    int   // seconds between background remainingCredits refreshes (default 300)
@@ -261,18 +271,43 @@ func LoadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("CREDIT_REFRESH_INTERVAL must be >= 10s, got %d", refreshSec)
 	}
 
-	// CREDIT_DISABLE_MAX_SEC caps only the GUESSED reset instant (the
-	// CREDIT_RESET_DAY fallback). A key is otherwise written off until its next
-	// monthly reset, which on 2026-12-01 turned a reset-boundary 432 into a
-	// month-long outage. 0 keeps the old behaviour as a rollback switch.
-	// Values between 1 and 59 are rejected: resetLoop only ticks once a minute,
+	// CREDIT_RESET_UTC_OFFSET_HOURS moves the fallback reset boundary off UTC.
+	// The observed behaviour is that Tavily's counters roll over somewhere in
+	// the American day, so assuming 00:00 UTC declares "reset already passed"
+	// hours before it actually has - and the next occurrence is a MONTH away.
+	// -12 (Baker Island, the last place to enter a new day) makes that
+	// assumption impossible until the whole planet has rolled over.
+	resetOffset, err := envInt("CREDIT_RESET_UTC_OFFSET_HOURS", -12)
+	if err != nil {
+		return Config{}, err
+	}
+	if resetOffset < -12 || resetOffset > 14 {
+		return Config{}, fmt.Errorf("CREDIT_RESET_UTC_OFFSET_HOURS must be -12..14, got %d", resetOffset)
+	}
+
+	// CREDIT_DISABLE_MAX_SEC is the CEILING on a guessed disable window, and
+	// CREDIT_DISABLE_RECHECK_SEC the FIRST re-probe delay (doubling per
+	// consecutive exhaustion up to the ceiling). A guessed reset is never
+	// trusted for a month: on 2026-12-01 that turned a reset-boundary 432 into
+	// a month-long outage. 0 for the ceiling keeps the legacy behaviour as a
+	// rollback switch. Values 1..59 are rejected: resetLoop ticks once a minute,
 	// so anything smaller is "retry every request" with extra steps.
-	disableMaxSec, err := envInt("CREDIT_DISABLE_MAX_SEC", 3600)
+	disableMaxSec, err := envInt("CREDIT_DISABLE_MAX_SEC", 7200)
 	if err != nil {
 		return Config{}, err
 	}
 	if disableMaxSec < 0 || (disableMaxSec > 0 && disableMaxSec < 60) {
 		return Config{}, fmt.Errorf("CREDIT_DISABLE_MAX_SEC must be 0 (legacy: disable until the guessed reset day) or >= 60, got %d", disableMaxSec)
+	}
+	recheckSec, err := envInt("CREDIT_DISABLE_RECHECK_SEC", 900)
+	if err != nil {
+		return Config{}, err
+	}
+	if recheckSec < 60 {
+		return Config{}, fmt.Errorf("CREDIT_DISABLE_RECHECK_SEC must be >= 60, got %d", recheckSec)
+	}
+	if disableMaxSec > 0 && recheckSec > disableMaxSec {
+		return Config{}, fmt.Errorf("CREDIT_DISABLE_RECHECK_SEC (%d) must be <= CREDIT_DISABLE_MAX_SEC (%d)", recheckSec, disableMaxSec)
 	}
 
 	proxyStr := strings.TrimSpace(os.Getenv("UPSTREAM_PROXY"))
@@ -379,8 +414,11 @@ func LoadConfig() (Config, error) {
 		LowCreditThreshold: lowCredit,
 		StopCreditThreshold: stopCredit,
 		CreditRefreshSec:   refreshSec,
-		CreditDisableMaxSec: disableMaxSec,
-		CreditDisableMax:    time.Duration(disableMaxSec) * time.Second,
+		CreditResetUTCOffset: resetOffset,
+		CreditDisableMaxSec:  disableMaxSec,
+		CreditDisableMax:     time.Duration(disableMaxSec) * time.Second,
+		CreditRecheckBaseSec: recheckSec,
+		CreditRecheckBase:    time.Duration(recheckSec) * time.Second,
 		FirecrawlMaxConcurrentPerKey:   maxConc,
 		FirecrawlConcurrencySaturation: saturation,
 		FirecrawlConcurrencyQueueMs:    queueMs,
@@ -762,14 +800,23 @@ func envUsdCents(key string, defCents int64) (int64, error) {
 }
 
 // fallbackReset computes the per-key fallback reset instant: the next occurrence
-// of day-of-month resetDay, at 00:00 UTC. Used only when the live
-// /v2/team/credit-usage endpoint cannot be reached for a key.
-func fallbackReset(now time.Time, resetDay int) time.Time {
-	y, m, _ := now.UTC().Date()
-	t := time.Date(y, m, resetDay, 0, 0, 0, 0, time.UTC)
-	if !t.After(now.UTC()) {
+// of day-of-month resetDay at 00:00 in the timezone utcOffsetHours away from
+// UTC. Used only when the provider reports no billing-period end.
+//
+// The offset exists because "day N at 00:00 UTC" is a guess about someone
+// else's calendar. Tavily demonstrably does NOT roll over at 00:00 UTC (the
+// pool was re-enabled at 2026-12-01T00:00:02Z and still got 432 at 01:12:59Z),
+// and a negative offset makes the guess LATER, which is the safe direction: an
+// early guess declares "this month's reset already happened" and the next
+// occurrence is a month away.
+func fallbackReset(now time.Time, resetDay, utcOffsetHours int) time.Time {
+	loc := time.FixedZone(fmt.Sprintf("reset%+dh", utcOffsetHours), utcOffsetHours*3600)
+	n := now.In(loc)
+	y, m, _ := n.Date()
+	t := time.Date(y, m, resetDay, 0, 0, 0, 0, loc)
+	if !t.After(n) {
 		// this month's reset day has passed -> next month
 		t = t.AddDate(0, 1, 0)
 	}
-	return t
+	return t.UTC()
 }

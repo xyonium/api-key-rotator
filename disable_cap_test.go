@@ -22,21 +22,33 @@ func TestDisableUntilReset_IncidentBoundary432(t *testing.T) {
 	now := time.Date(2026, 12, 1, 1, 12, 59, 0, time.UTC)
 
 	cases := []struct {
-		name     string
-		cap      time.Duration
-		want     time.Time
-		wantSrc  string
+		name    string
+		cap     time.Duration
+		recheck time.Duration
+		offset  int
+		want    time.Time
+		wantSrc string
 	}{
 		{
-			name:    "legacy: 0 trusts the guessed reset (the bug)",
+			name:    "legacy: 0 + UTC trusts the guessed reset (reproduces the bug)",
 			cap:     0,
+			offset:  0,
 			want:    time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
 			wantSrc: "fallback",
 		},
 		{
-			name:    "default 1h cap",
-			cap:     time.Hour,
-			want:    now.Add(time.Hour),
+			name:    "legacy offset alone already avoids the month lock",
+			cap:     0,
+			offset:  -12,
+			want:    time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC),
+			wantSrc: "fallback",
+		},
+		{
+			name:    "UTC-12 + 15m first re-probe",
+			cap:     2 * time.Hour,
+			recheck: 15 * time.Minute,
+			offset:  -12,
+			want:    now.Add(15 * time.Minute),
 			wantSrc: "fallback_capped",
 		},
 	}
@@ -45,7 +57,10 @@ func TestDisableUntilReset_IncidentBoundary432(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := NewKeyPool([]string{"tv-a"})
 			pool.SetThresholds(10, 2)
-			p := &Profile{Name: "tavily", CreditResetDay: 1, CreditDisableMax: tc.cap, pool: pool}
+			p := &Profile{
+				Name: "tavily", CreditResetDay: 1, CreditDisableMax: tc.cap,
+				CreditRecheckBase: tc.recheck, CreditResetUTCOffset: tc.offset, pool: pool,
+			}
 
 			until, source := disableUntilReset(p, nil, 0, "tv-a", now, newLogger("error"))
 			if !until.Equal(tc.want) {
@@ -90,7 +105,11 @@ func TestDisableUntilReset_PeriodEndNotCapped_PastEndCapped(t *testing.T) {
 	newFC := func() *Profile {
 		pool := NewKeyPool([]string{"fc-a"})
 		pool.SetThresholds(10, 2)
-		return &Profile{Name: "firecrawl", Upstream: fake.URL, CreditResetDay: 1, CreditDisableMax: time.Hour, pool: pool}
+		return &Profile{
+			Name: "firecrawl", Upstream: fake.URL, CreditResetDay: 1,
+			CreditDisableMax: time.Hour, CreditRecheckBase: 15 * time.Minute,
+			CreditResetUTCOffset: -12, pool: pool,
+		}
 	}
 
 	p := newFC()
@@ -108,10 +127,12 @@ func TestDisableUntilReset_PeriodEndNotCapped_PastEndCapped(t *testing.T) {
 	if source != "fallback_capped" {
 		t.Fatalf("stale periodEnd should fall back to the capped guess, got source %q", source)
 	}
-	if d := until.Sub(now); d < 59*time.Minute || d > 61*time.Minute {
-		t.Fatalf("stale periodEnd produced a %v window, want ~1h", d)
+	// A stale period end must not be trusted, but it also must not fall through
+	// to the uncapped monthly guess: the first re-probe is the backoff base.
+	if d := until.Sub(now); d < 14*time.Minute || d > 16*time.Minute {
+		t.Fatalf("stale periodEnd produced a %v window, want the 15m re-probe base", d)
 	}
-	if fallbackReset(now, 1).Equal(until) {
+	if fallbackReset(now, 1, 0).Equal(until) {
 		t.Fatal("stale periodEnd fell through to the uncapped monthly guess")
 	}
 }
@@ -133,14 +154,17 @@ func TestRotator_Tavily432BoundaryNotMonthLocked(t *testing.T) {
 
 	cfg := cfgFor(fake)
 	cfg.CreditResetDay = 1
-	cfg.CreditDisableMax = time.Hour
-	cfg.CreditDisableMaxSec = 3600
+	cfg.CreditDisableMax = 2 * time.Hour
+	cfg.CreditDisableMaxSec = 7200
+	cfg.CreditRecheckBase = 15 * time.Minute
+	cfg.CreditResetUTCOffset = -12
 	tavPool := NewKeyPool([]string{"tv-a", "tv-b", "tv-c"})
 	tavPool.SetThresholds(10, 2)
 	tv := &Profile{
 		Name: "tavily", RoutePrefix: "/tavily", Upstream: fake.URL,
 		UpstreamHost: httptestURLHost(fake.URL), CreditResetDay: 1,
-		CreditDisableMax: time.Hour, pool: tavPool,
+		CreditDisableMax: 2 * time.Hour, CreditRecheckBase: 15 * time.Minute,
+		CreditResetUTCOffset: -12, pool: tavPool,
 	}
 	r := newRotator(cfg, []*Profile{tv}, fake.Client(), newLogger("error"))
 
@@ -159,8 +183,8 @@ func TestRotator_Tavily432BoundaryNotMonthLocked(t *testing.T) {
 			t.Fatalf("key%d should be disabled", k.Index)
 		}
 		d := k.DisabledUntil.Sub(before)
-		if d > 61*time.Minute {
-			t.Fatalf("key%d locked for %v (month-lock regressed), want ~1h", k.Index, d)
+		if d > 16*time.Minute {
+			t.Fatalf("key%d locked for %v (month-lock / backoff regressed), want ~15m", k.Index, d)
 		}
 		if k.DisabledReason != "credit:fallback_capped" {
 			t.Fatalf("key%d reason = %q, want credit:fallback_capped", k.Index, k.DisabledReason)
@@ -170,11 +194,11 @@ func TestRotator_Tavily432BoundaryNotMonthLocked(t *testing.T) {
 		t.Fatalf("NextReenable = %v, want a future instant", snap.NextReenable)
 	}
 
-	// The cap expires: keys come back without a restart (one per tick).
-	if n := tavPool.ReenableDueAtMost(before.Add(61*time.Minute), 1); n != 1 {
+	// The first re-probe window expires: keys come back without a restart.
+	if n := tavPool.ReenableDueAtMost(before.Add(16*time.Minute), 1); n != 1 {
 		t.Fatalf("first canary tick re-enabled %d keys, want exactly 1", n)
 	}
-	if n := tavPool.ReenableDueAtMost(before.Add(62*time.Minute), 0); n != 2 {
+	if n := tavPool.ReenableDueAtMost(before.Add(17*time.Minute), 0); n != 2 {
 		t.Fatalf("second tick re-enabled %d keys, want the remaining 2", n)
 	}
 	if idx, _ := tavPool.Current(); idx < 0 {
@@ -190,7 +214,7 @@ func TestBuildProfiles_CreditDisableMaxPropagates(t *testing.T) {
 		env  string
 		want time.Duration
 	}{
-		{"", time.Hour},
+		{"", 2 * time.Hour},
 		{"0", 0},
 		{"900", 15 * time.Minute},
 	}
@@ -334,4 +358,60 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+// The re-probe backoff: a first rejection retries in minutes (a reset-boundary
+// lag clears fast), and each consecutive rejection without a success backs off
+// geometrically up to the ceiling, so a genuinely dead key stops costing
+// requests instead of being probed forever at the same rate.
+func TestDisableUntilReset_RecheckBackoff(t *testing.T) {
+	now := time.Date(2026, 12, 1, 1, 12, 59, 0, time.UTC)
+	pool := NewKeyPool([]string{"tv-a"})
+	pool.SetThresholds(10, 2)
+	p := &Profile{
+		Name: "tavily", CreditResetDay: 1, CreditResetUTCOffset: -12,
+		CreditRecheckBase: 15 * time.Minute, CreditDisableMax: 2 * time.Hour, pool: pool,
+	}
+
+	want := []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 2 * time.Hour}
+	for i, w := range want {
+		until, source := disableUntilReset(p, nil, 0, "tv-a", now, newLogger("error"))
+		if source != "fallback_capped" {
+			t.Fatalf("step %d: source = %q, want fallback_capped", i, source)
+		}
+		if d := until.Sub(now); d != w {
+			t.Fatalf("step %d: window = %v, want %v (streak=%d)", i, d, w, pool.ExhaustedStreak(0))
+		}
+		// Simulate the key coming back and being rejected again.
+		pool.ReenableDueAtMost(until.Add(time.Second), 0)
+	}
+
+	// A success resets the streak, so the next rejection is fast again.
+	pool.ReenableDueAtMost(now.Add(24*time.Hour), 0)
+	pool.RecordSuccess(0)
+	if got := pool.ExhaustedStreak(0); got != 0 {
+		t.Fatalf("streak after success = %d, want 0", got)
+	}
+	until, _ := disableUntilReset(p, nil, 0, "tv-a", now, newLogger("error"))
+	if d := until.Sub(now); d != 15*time.Minute {
+		t.Fatalf("window after success = %v, want the 15m base", d)
+	}
+}
+
+// A guessed reset must never be trusted for a month even with the legacy
+// ceiling of 0, as long as the timezone offset is in play.
+func TestDisableUntilReset_TimezoneAlonePreventsMonthLock(t *testing.T) {
+	now := time.Date(2026, 12, 1, 1, 12, 59, 0, time.UTC)
+	for _, cap := range []time.Duration{0, 2 * time.Hour} {
+		pool := NewKeyPool([]string{"tv-a"})
+		pool.SetThresholds(10, 2)
+		p := &Profile{
+			Name: "tavily", CreditResetDay: 1, CreditResetUTCOffset: -12,
+			CreditRecheckBase: 15 * time.Minute, CreditDisableMax: cap, pool: pool,
+		}
+		until, _ := disableUntilReset(p, nil, 0, "tv-a", now, newLogger("error"))
+		if until.Sub(now) > 24*time.Hour {
+			t.Fatalf("cap=%v: locked for %v, want out within a day", cap, until.Sub(now))
+		}
+	}
 }

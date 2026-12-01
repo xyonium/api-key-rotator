@@ -453,7 +453,7 @@ func hasPeriodEnd(name string) bool {
 // exhausted key is re-probed hourly instead of being written off until next
 // month. Real exhaustion simply 432s again and the cap re-applies.
 func disableUntilReset(p *Profile, client *http.Client, index int, key string, now time.Time, log *logger) (time.Time, string) {
-	reset, source := fallbackReset(now, p.CreditResetDay), "fallback"
+	reset, source := fallbackReset(now, p.CreditResetDay, p.poolResetUTCOffset()), "fallback"
 	if hasPeriodEnd(p.Name) {
 		u := fetchUsageFor(p, client, key, log)
 		// A period end in the past means the provider's own billing data is
@@ -464,11 +464,46 @@ func disableUntilReset(p *Profile, client *http.Client, index int, key string, n
 			reset, source = u.periodEnd, "period_end"
 		}
 	}
-	if source == "fallback" && p.CreditDisableMax > 0 {
-		if capT := now.Add(p.CreditDisableMax); capT.Before(reset) {
-			reset, source = capT, "fallback_capped"
+	if source == "fallback" {
+		// The reset instant is a GUESS, so the key is re-probed instead of being
+		// written off until it. The first re-probe is soon (a reset-boundary lag
+		// clears in minutes); consecutive exhaustions back off geometrically to
+		// the ceiling (a genuinely dead key stops costing requests).
+		// +1 because the streak still counts only PAST rejections here: this
+		// rejection is the next one, and the window should reflect it.
+		window := p.recheckWindow(p.pool.ExhaustedStreak(index) + 1)
+		if p.CreditDisableMax > 0 && window > p.CreditDisableMax {
+			window = p.CreditDisableMax
+		}
+		if window > 0 {
+			if capT := now.Add(window); capT.Before(reset) {
+				reset, source = capT, "fallback_capped"
+			}
 		}
 	}
 	p.pool.DisableWithReason(index, reset, "credit:"+source)
 	return reset, source
+}
+
+// poolResetUTCOffset returns the timezone offset used for the fallback reset
+// (0 when unset, i.e. legacy UTC semantics).
+func (p *Profile) poolResetUTCOffset() int { return p.CreditResetUTCOffset }
+
+// recheckWindow returns how long to wait before re-probing a key whose reset
+// instant is a guess: base * 2^(streak-1), clamped to non-negative values.
+// streak 0/1 => base (minutes), 2 => 2*base, 3 => 4*base, ...
+func (p *Profile) recheckWindow(streak int) time.Duration {
+	base := p.CreditRecheckBase
+	if base <= 0 {
+		return 0
+	}
+	if streak <= 1 {
+		return base
+	}
+	// Cap the shift so a long-dead key cannot overflow the Duration.
+	shift := streak - 1
+	if shift > 6 {
+		shift = 6
+	}
+	return base * time.Duration(1<<uint(shift))
 }

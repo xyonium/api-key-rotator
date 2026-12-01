@@ -60,6 +60,10 @@ type KeyPool struct {
 	// re-disabled. Either way the pool ends up in a state that only the 24h
 	// daily refresh could correct.
 	gen []uint64
+	// exhaustedStreak[i] counts CONSECUTIVE credit rejections of key i with no
+	// success in between. It drives the re-probe backoff: a reset-boundary lag
+	// (streak 1) retries in minutes, a genuinely dead key backs off to the cap.
+	exhaustedStreak []int
 	// remainingCredits[i] is the last known credit balance for key i. Unknown
 	// until the first refresh; math.MaxInt64 means "unmeasured, assume plenty".
 	remainingCredits []int64
@@ -87,6 +91,7 @@ func NewKeyPool(keys []string) *KeyPool {
 		disabledReason:   make([]string, len(keys)),
 		disabledAt:       make([]time.Time, len(keys)),
 		gen:              make([]uint64, len(keys)),
+		exhaustedStreak:  make([]int, len(keys)),
 		remainingCredits: make([]int64, len(keys)),
 		cooldownUntil:    make([]time.Time, len(keys)),
 		inFlight:         make([]int, len(keys)),
@@ -350,6 +355,10 @@ func (p *KeyPool) RecordSuccess(index int) {
 		if index < len(p.cooldownUntil) {
 			p.cooldownUntil[index] = time.Time{}
 		}
+		// Proven good: the next credit rejection starts the backoff over.
+		if index < len(p.exhaustedStreak) {
+			p.exhaustedStreak[index] = 0
+		}
 	}
 }
 
@@ -444,6 +453,17 @@ func (p *KeyPool) SetCreditsIfGeneration(index int, credits int64, gen uint64) b
 	return true
 }
 
+// ExhaustedStreak returns how many consecutive credit rejections key index has
+// had since its last success (0 = last request succeeded or never failed).
+func (p *KeyPool) ExhaustedStreak(index int) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.exhaustedStreak) {
+		return 0
+	}
+	return p.exhaustedStreak[index]
+}
+
 // Generation returns key index's current state generation. Capture it before
 // an async balance fetch and pass it to SetCreditsIfGeneration.
 func (p *KeyPool) Generation(index int) uint64 {
@@ -476,6 +496,7 @@ func (p *KeyPool) DisableWithReason(index int, until time.Time, reason string) {
 	p.disabledReason[index] = reason
 	p.disabledAt[index] = time.Now().UTC()
 	p.gen[index]++
+	p.exhaustedStreak[index]++
 	// A disabled key never carries a balance: leaving the old value would let
 	// healthz report "rich but unusable" and mask an exhausted pool.
 	p.remainingCredits[index] = 0

@@ -388,7 +388,7 @@ func TestFinanceResetAlignsWithCreditResetDay(t *testing.T) {
 	p := &Profile{Name: "fmp", CreditResetDay: 3}
 	_ = p
 	now := time.Date(2026, 9, 11, 8, 0, 0, 0, time.UTC)
-	got := fallbackReset(now, 3)
+	got := fallbackReset(now, 3, 0)
 	want := time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC)
 	if got != want {
 		t.Fatalf("fallbackReset = %v, want %v (next occurrence of day 3 UTC)", got, want)

@@ -1,7 +1,13 @@
 # Tavily 432 月度锁死 — 设计（Disable 时长与 432 判定）
 
 **Date:** 2026-12-01
-**Status:** Approved (Kimi + Gemini Pro + GLM 三方复核后修订)
+**Status:** Approved (Kimi + Gemini Pro + GLM 三方复核后修订，v2 时区化)
+
+> **v2 修订（重要）**：用户指出月度刷新可能按美国时间而非 UTC。核查后确认——
+> 2026-12-01T00:00:02Z 月度 re-enable，01:12:59Z 仍 432，而 09:01:54Z 直连
+> `/search` 已经 200。即真实翻月发生在 01:13Z 之后，**UTC 0 点这个假设本身就是错的**，
+> 这才是"锁一个月"的直接原因（不是 432 判定的问题）。v2 因此增加
+> `CREDIT_RESET_UTC_OFFSET_HOURS`（默认 -12）与递增复核退避，见下方 S6/S7。
 **Repo:** `api-key-rotator`
 **Prior specs:** `2026-07-21-tavily-key-rotation-design.md`, `2026-08-29-exa-key-rotation-design.md`
 
@@ -128,12 +134,38 @@ go test -race -run 'TestKeyPool|TestReenableDue|TestDisableUntilReset|TestRotato
 go build                → ok
 ```
 
-事故回归用例 `TestDisableUntilReset_IncidentBoundary432` 用日志里的真实时刻
-`2026-12-01T01:12:59Z` 断言：`Max=0` → `2027-01-01`（复现 bug），`Max=1h` →
-`02:12:59Z`。`TestRotator_Tavily432BoundaryNotMonthLocked` 端到端确认 503 带
-`Retry-After`、`DisabledReason=credit:fallback_capped`、到期后 canary 逐把恢复。
+事故回归：`TestDisableUntilReset_IncidentBoundary432` 用日志真实时刻
+`2026-12-01T01:12:59Z` 断言三种组合——`cap=0,offset=0` → `2027-01-01`（复现 bug）、
+`cap=0,offset=-12` → `2026-12-01T12:00Z`（仅时区就够）、`offset=-12+15m` →
+`01:27:59Z`。`TestDisableUntilReset_RecheckBackoff` 断言 15m→30m→1h→2h→2h 的
+递增与"成功后回到 15m"。`TestFallbackReset_TimezoneOffset` 断言
+`-12` 下 01:12:59Z 得到 `Dec 1 12:00Z` 而非 `Jan 1`。
+
+## v2 新增的两条（S6/S7）
+
+### S6 时区化的重置日（`CREDIT_RESET_UTC_OFFSET_HOURS`，默认 -12）
+
+`CREDIT_RESET_DAY` 的 00:00 在哪个时区求值。-12 = 地球上最后一个进入新一天的
+地方（Baker Island），因此"本月重置已经过去"只会在全星球都翻月之后才成立。
+
+方向性很关键：**猜晚是安全的**（多等一个受上界约束的复核窗口），**猜早是致命的**
+（跳到下个月）。用户提的"美国西部/日期变更线"方向正确；取 -12 而不是 -8，是因为
+实测 01:12Z→09:02Z 之间的具体小时无法进一步收窄，取最保守值不需要额外的概率假设。
+
+### S7 递增复核退避（`CREDIT_DISABLE_RECHECK_SEC` 900 → 上限 7200）
+
+猜测出来的 reset 不再"一次判定"，而是 `base * 2^(streak-1)`：
+15m → 30m → 1h → 2h（封顶）。成功一次清零。这样：
+- 边界滞后（连续 1 次）→ 15 分钟后就能恢复，不用等一个小时；
+- 真耗尽 → 退避到 2 小时一次，一天最多 12 次探针，而不是每小时一次；
+- 每次探针都是一次真实 432（不计费），代价可忽略。
+
+`streak` 用 `ExhaustedStreak(i)`（成功清零），取用时 `+1`——计的是"过去"的拒绝次数，
+当前这次也要算进去，否则前两个窗口都是 15m（这个 off-by-one 被测试抓到过）。
 
 ## 遗留（本次不做，已记录）
 
-- 真耗尽 + 并发时仍可能出现"每小时一轮同步脉冲"（Kimi 指出：无 per-key 单探针租约，并发请求可在首个 432 返回前同时选中同一 key）。要彻底解决需要 `probePending` 状态机，超出本次补丁范围。
-- `ReenableDue` 对 exa 未重新播种 `BudgetMicro`，重放开后 `Decrement` 失效（既有问题，S1 使其从每月一次变为每小时一次，建议下一轮修）。
+- 真耗尽 + 并发时仍可能出现"退避窗口到期后被并发请求同时打穿"（无 per-key 单探针租约）。
+  要彻底解决需要 `probePending` 状态机。
+- Tavily 实际翻月的精确时刻仍未确定（只确定在 `01:13Z`–`09:02Z` 之间）。若将来
+  `/usage` 的 `plan_usage` 恢复实时性，可以用它来精确判定而不是靠时区假设。

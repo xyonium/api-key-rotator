@@ -61,7 +61,9 @@ to keep old callers working while they migrate. Flip
 | `MAX_BODY_BYTES` | `16777216` (16 MiB) | Cap on a buffered response body. Above it, forwarded untouched. `0` = no cap. |
 | `PROXY_BASE_URL` | (from `Host` header) | Base used when rewriting `next` URLs. |
 | `CREDIT_RESET_DAY` | `1` | Fallback day-of-month (1-31, UTC) when a key's billing reset can't be auto-detected. See "Credit disabling" below. |
-| `CREDIT_DISABLE_MAX_SEC` | `3600` | Upper bound on a **guessed** (fallback) disable window; `0` = legacy "trust the guessed reset day". Real provider billing-period ends are never capped. Min `60`. See "Credit disabling" below. |
+| `CREDIT_RESET_UTC_OFFSET_HOURS` | `-12` | Timezone (hours from UTC) in which `CREDIT_RESET_DAY`'s midnight is evaluated. `-12` = the last place on Earth to enter a new day, so "the month rolled over" is only assumed once it has everywhere. See "Credit disabling" below. |
+| `CREDIT_DISABLE_RECHECK_SEC` | `900` | First re-probe delay after a **guessed** reset, doubling per consecutive exhaustion of the same key. Min `60`, must be `<=` the max below. |
+| `CREDIT_DISABLE_MAX_SEC` | `7200` | Ceiling on a **guessed** (fallback) disable window; `0` = legacy "trust the guessed reset day". Real provider billing-period ends are never capped. Min `60`. See "Credit disabling" below. |
 | `LOW_CREDIT_THRESHOLD` | `10` | Switch off a key (rotate to the next) when its predicted `remainingCredits` drops to/below this. |
 | `STOP_CREDIT_THRESHOLD` | `2` | Stop accepting requests when every key is below this. Must be <= `LOW_CREDIT_THRESHOLD`. |
 | `CREDIT_REFRESH_INTERVAL` | `300` | Seconds; minimum interval between credit refreshes of a low-balance key. See "Credit-aware selection". |
@@ -191,14 +193,24 @@ and risk account flags).
   a different day per key - not a universal date.
 - If the credit-usage call fails, the key is disabled until the next
   occurrence of `CREDIT_RESET_DAY` (UTC) as a **fallback - a guess**.
-- **A guess is never trusted for more than `CREDIT_DISABLE_MAX_SEC`** (default
-  1h, `0` = legacy). Only the fallback path is capped; a real
-  `billingPeriodEnd` is authoritative and stays untouched. Without this cap,
-  a 432/402 arriving shortly after the monthly reset computes "next month" and
-  writes the key off for ~30 days: on 2026-12-01 a reset-boundary 432 locked
-  the entire Tavily pool until 2027-01-01 while every key was serving 200s.
-  A genuinely exhausted key simply gets rejected again when the cap expires,
-  so the cost is one real request per key per window instead of an outage.
+- **The guess is evaluated in a late timezone and never trusted for long.**
+  Two independent safeguards, because they fix different mistakes:
+  - `CREDIT_RESET_UTC_OFFSET_HOURS` (default `-12`) evaluates "day N at 00:00"
+    in the LAST timezone on Earth to enter the new day. Providers do not roll
+    counters over at 00:00 UTC: on 2026-12-01 the pool was re-enabled at
+    `00:00:02Z` and still rejected at `01:12:59Z`, eight-plus hours before the
+    American day even started. Assuming UTC declares "this month's reset
+    already happened" and the next occurrence is a MONTH away.
+  - `CREDIT_DISABLE_RECHECK_SEC` / `CREDIT_DISABLE_MAX_SEC` (default 15m → 2h)
+    re-probe instead of committing: the first rejection retries after 15m
+    (a boundary lag clears in minutes), and each consecutive rejection without
+    a success doubles the wait up to the ceiling, so a genuinely dead key stops
+    costing requests. Only this path is capped - a real `billingPeriodEnd` is
+    authoritative and untouched.
+
+  Together: `2026-12-01T01:12:59Z` now re-probes at `01:27:59Z` instead of
+  disabling until `2027-01-01`, and the keys were in fact healthy the whole
+  time.
 - **429 (rate limit)** and **401 (auth)** rotate but do NOT disable -
   they are transient or account-global, and disabling on them would take a
   good key offline. **403** is retried with backoff, never disabled.
@@ -249,8 +261,9 @@ Tavily. Requests whose path starts with `TAVILY_ROUTE_PREFIX` (default
   stays unmeasured. Tavily returns no billing-period end (`/usage` has no
   period field, and `/account`, `/billing`, `/plan`, `/v2/team/credit-usage`
   are all 404), so a disabled key re-enables at the `CREDIT_RESET_DAY`
-  fallback - which is **capped by `CREDIT_DISABLE_MAX_SEC`** (default 1h)
-  because that instant is a guess, not provider truth. Note the counters
+  fallback - which is evaluated in `CREDIT_RESET_UTC_OFFSET_HOURS` (default
+  `-12`) and re-probed on a `CREDIT_DISABLE_RECHECK_SEC` backoff because that
+  instant is a guess, not provider truth. Note the counters
   returned by `/usage` are **not real-time** (observed lagging >20 minutes
   after a burst, and still showing `plan_usage: 0` while a real 432 was being
   returned), so they can never be used to veto a 432.
