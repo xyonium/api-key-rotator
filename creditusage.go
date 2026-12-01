@@ -464,15 +464,22 @@ func disableUntilReset(p *Profile, client *http.Client, index int, key string, n
 			reset, source = u.periodEnd, "period_end"
 		}
 	}
-	if source == "fallback" {
+	if source == "fallback" && p.CreditDisableMax > 0 {
 		// The reset instant is a GUESS, so the key is re-probed instead of being
 		// written off until it. The first re-probe is soon (a reset-boundary lag
 		// clears in minutes); consecutive exhaustions back off geometrically to
 		// the ceiling (a genuinely dead key stops costing requests).
+		//
+		// CreditDisableMax == 0 means the documented LEGACY behaviour ("trust
+		// the guessed reset day, no re-probing"), so the whole branch is gated
+		// on it. Writing this as `if window > 0` instead left the re-probe
+		// active even when the operator asked for legacy, turning the escape
+		// hatch into "cap at 64*base" - the opposite of a rollback switch.
+		//
 		// +1 because the streak still counts only PAST rejections here: this
 		// rejection is the next one, and the window should reflect it.
 		window := p.recheckWindow(p.pool.ExhaustedStreak(index) + 1)
-		if p.CreditDisableMax > 0 && window > p.CreditDisableMax {
+		if window > p.CreditDisableMax {
 			window = p.CreditDisableMax
 		}
 		if window > 0 {
@@ -500,10 +507,16 @@ func (p *Profile) recheckWindow(streak int) time.Duration {
 	if streak <= 1 {
 		return base
 	}
-	// Cap the shift so a long-dead key cannot overflow the Duration.
+	// Cap the shift so a long-dead key cannot overflow the Duration, and bail to
+	// the base when even that would overflow: base * 64 must stay positive or
+	// the caller's `window > 0` guard silently disables the cap.
 	shift := streak - 1
 	if shift > 6 {
 		shift = 6
+	}
+	const maxDuration = time.Duration(1<<63 - 1)
+	if base > maxDuration>>uint(shift) {
+		return maxDuration
 	}
 	return base * time.Duration(1<<uint(shift))
 }

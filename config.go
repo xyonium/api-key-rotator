@@ -299,12 +299,25 @@ func LoadConfig() (Config, error) {
 	if disableMaxSec < 0 || (disableMaxSec > 0 && disableMaxSec < 60) {
 		return Config{}, fmt.Errorf("CREDIT_DISABLE_MAX_SEC must be 0 (legacy: disable until the guessed reset day) or >= 60, got %d", disableMaxSec)
 	}
+	// Guard the int -> time.Duration conversion: a value above ~2.1e9 seconds
+	// overflows down to a NEGATIVE Duration, which silently disables every
+	// `CreditDisableMax > 0` check (i.e. the cap and the legacy switch both
+	// vanish). 30 days is already indistinguishable from "off".
+	const disableMaxLimitSec = 30 * 24 * 60 * 60
+	if disableMaxSec > disableMaxLimitSec {
+		return Config{}, fmt.Errorf("CREDIT_DISABLE_MAX_SEC must be <= %d (30 days), got %d", disableMaxLimitSec, disableMaxSec)
+	}
 	recheckSec, err := envInt("CREDIT_DISABLE_RECHECK_SEC", 900)
 	if err != nil {
 		return Config{}, err
 	}
 	if recheckSec < 60 {
 		return Config{}, fmt.Errorf("CREDIT_DISABLE_RECHECK_SEC must be >= 60, got %d", recheckSec)
+	}
+	// The backoff multiplies this by up to 64; cap the input so the product
+	// cannot overflow (see CreditRecheckBase consumers).
+	if recheckSec > disableMaxLimitSec {
+		return Config{}, fmt.Errorf("CREDIT_DISABLE_RECHECK_SEC must be <= %d (30 days), got %d", disableMaxLimitSec, recheckSec)
 	}
 	if disableMaxSec > 0 && recheckSec > disableMaxSec {
 		return Config{}, fmt.Errorf("CREDIT_DISABLE_RECHECK_SEC (%d) must be <= CREDIT_DISABLE_MAX_SEC (%d)", recheckSec, disableMaxSec)
@@ -813,10 +826,33 @@ func fallbackReset(now time.Time, resetDay, utcOffsetHours int) time.Time {
 	loc := time.FixedZone(fmt.Sprintf("reset%+dh", utcOffsetHours), utcOffsetHours*3600)
 	n := now.In(loc)
 	y, m, _ := n.Date()
-	t := time.Date(y, m, resetDay, 0, 0, 0, 0, loc)
+	t := resetOn(y, m, resetDay, loc)
 	if !t.After(n) {
 		// this month's reset day has passed -> next month
-		t = t.AddDate(0, 1, 0)
+		y, m, _ = time.Date(y, m, 1, 0, 0, 0, 0, loc).AddDate(0, 1, 0).Date()
+		t = resetOn(y, m, resetDay, loc)
 	}
 	return t.UTC()
+}
+
+// resetOn builds the reset instant for the given month, CLAMPING the day to the
+// month's length.
+//
+// time.Date normalises an out-of-range day FORWARD (2027-02-31 becomes
+// 2027-03-03), so an unclamped CREDIT_RESET_DAY=31 would make a February reset
+// land in March and, worse, make a late-January evaluation jump a whole month.
+// Clamping matches what a human means by "the 31st, or the last day if shorter".
+func resetOn(y int, m time.Month, day int, loc *time.Location) time.Time {
+	if last := daysIn(y, m, loc); day > last {
+		day = last
+	}
+	if day < 1 {
+		day = 1
+	}
+	return time.Date(y, m, day, 0, 0, 0, 0, loc)
+}
+
+// daysIn returns the number of days in the given month.
+func daysIn(y int, m time.Month, loc *time.Location) int {
+	return time.Date(y, m+1, 0, 0, 0, 0, 0, loc).Day()
 }

@@ -94,7 +94,7 @@ to keep old callers working while they migrate. Flip
 ## Endpoints
 
 - `GET /healthz` -> `200 {"ok":true}` if at least one key is usable, else `503`. Docker healthcheck target.
-- `GET /status` -> pool size, current index, per-key stats, disabled state, and `remainingCredits` (keys masked to last 4 chars; `-1` = unmeasured).
+- `GET /status` -> pool size, current index, per-key stats, disabled state, and `remainingCredits` (keys masked to last 4 chars; `-1` = unmeasured). A disabled key also carries `disabledUntil`, `disabledAt`, `disabledReason` (e.g. `credit:fallback_capped`) and `exhaustedStreak` (which backoff step it is on), and the pool carries `nextReenable`; **all of these are omitted entirely when nothing is disabled** - a missing field means "nothing to re-enable", never a zero timestamp.
 
 ## Credit-aware key selection
 
@@ -263,10 +263,15 @@ Tavily. Requests whose path starts with `TAVILY_ROUTE_PREFIX` (default
   are all 404), so a disabled key re-enables at the `CREDIT_RESET_DAY`
   fallback - which is evaluated in `CREDIT_RESET_UTC_OFFSET_HOURS` (default
   `-12`) and re-probed on a `CREDIT_DISABLE_RECHECK_SEC` backoff because that
-  instant is a guess, not provider truth. Note the counters
-  returned by `/usage` are **not real-time** (observed lagging >20 minutes
-  after a burst, and still showing `plan_usage: 0` while a real 432 was being
-  returned), so they can never be used to veto a 432.
+  instant is a guess, not provider truth.
+- **The `/usage` counters lag by HOURS** (measured 2026-12-01: usage from
+  ~09:00Z only showed up at ~16:5xZ; ten searches re-read immediately did not
+  move them). They do eventually catch up, and then each key reports its own
+  number (62 / 5 / 10 / 4 / 66 / 9 on six keys), i.e. every key is a separate
+  account. Two rules follow: a positive balance can never veto a 432 (it is a
+  stale reading, not evidence), and a stale ZERO must never strand a key that
+  upstream just served - so a successful response clears a measured balance
+  that sits below the stop threshold.
 - **Credit thresholds**: `TAVILY_LOW_CREDIT_THRESHOLD` and
   `TAVILY_STOP_CREDIT_THRESHOLD` mirror the Firecrawl thresholds but
   apply to the Tavily pool independently.

@@ -142,6 +142,10 @@ func (r *rotator) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	maxRotations := r.cfg.MaxPasses * len(p.pool.keys)
 	var lastStatus int
+	// exhaustedAtEntry: the pool was already empty when the request arrived, so
+	// no upstream attempt happened. Distinguishes "all keys cooling down" from
+	// "every key failed at the network level".
+	var exhaustedAtEntry bool
 	var lastHeader http.Header
 	var lastBody []byte
 	var overCap bool
@@ -252,10 +256,22 @@ func (r *rotator) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			// guess - log which, because "until reset" alone hid a month-long
 			// lock in the 2026-12-01 incident.
 			if p.isCreditExhausted(res.status, res.body) {
-				until, source := disableUntilReset(p, r.client, res.idx, res.key, time.Now().UTC(), r.log)
+				now := time.Now().UTC()
+				// Capture what the DECISION was based on. "boundary lag vs truly
+				// exhausted" is the question an operator has to answer after an
+				// incident, and until= alone cannot answer it: the guessed reset
+				// (before capping) and the backoff step are the discriminating
+				// fields.
+				guess := fallbackReset(now, p.CreditResetDay, p.poolResetUTCOffset())
+				balanceBefore := p.pool.PredictedRemaining(res.idx)
+				until, source := disableUntilReset(p, r.client, res.idx, res.key, now, r.log)
 				r.log.warn("key credit-disabled", "profile", p.Name, "key", res.idx, "masked", maskKey(res.key),
 					"status", res.status, "until", until.UTC().Format(time.RFC3339), "source", source,
-					"exhausted", p.pool.Snapshot().Keys[res.idx].Stats.Exhausted)
+					"window", until.Sub(now).Truncate(time.Second).String(),
+					"guessedReset", guess.UTC().Format(time.RFC3339),
+					"streak", p.pool.ExhaustedStreak(res.idx),
+					"balanceBefore", balanceBefore,
+					"exhaustedTotal", p.pool.Snapshot().Keys[res.idx].Stats.Exhausted)
 			}
 			prev := res.idx
 			p.pool.AdvanceAfter(res.header)
@@ -264,7 +280,8 @@ func (r *rotator) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 			continue
 		case resExhausted:
-			r.log.warn("no usable keys (all below stop credit threshold)", "profile", p.Name, "keys", p.pool.Snapshot().Keys)
+			exhaustedAtEntry = true
+			r.log.warn("no usable keys (all credit-disabled or below stop threshold)", "profile", p.Name, "keys", p.pool.Snapshot().Keys)
 		}
 
 		if cleanBreak || res.kind == resExhausted {
@@ -272,7 +289,12 @@ func (r *rotator) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	if !cleanBreak {
+	// exhaustedAtEntry means no key was even attempted because every key is
+	// already disabled: that is not a network failure. Reporting it as
+	// "unreachable (network/DNS/TLS or egress blocked)" is exactly the wrong
+	// hint - it sends an operator to check egress while the pool is simply
+	// cooling down - and that is what the 2026-12-01 incident log did.
+	if !cleanBreak && !exhaustedAtEntry {
 		// lastStatus==0 means NO key even got an HTTP response (netErr on every
 		// attempt). That's network/DNS/TLS or an egress-IP block, NOT "keys
 		// exhausted". Say so explicitly so a client doesn't misread this as

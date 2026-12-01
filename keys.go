@@ -24,10 +24,19 @@ type keySnapshot struct {
 	Last4            string    `json:"last4"`
 	Stats            keyStat   `json:"stats"`
 	Disabled         bool      `json:"disabled"`
-	DisabledUntil    time.Time `json:"disabledUntil,omitempty"`
+	// omitzero, not omitempty: time.Time is a struct, and encoding/json's
+	// omitempty does NOT drop struct zero values. With omitempty a healthy key
+	// serialised as "0001-01-01T00:00:00Z", which reads as a real instant to
+	// every consumer (jq, Python, Prometheus) and produced a month-long
+	// "next re-enable" in the past.
+	DisabledUntil    time.Time `json:"disabledUntil,omitzero"`
 	DisabledReason   string    `json:"disabledReason,omitempty"`
-	DisabledAt       time.Time `json:"disabledAt,omitempty"`
+	DisabledAt       time.Time `json:"disabledAt,omitzero"`
 	RemainingCredits int64     `json:"remainingCredits"`
+	// ExhaustedStreak is how many consecutive credit rejections this key has had
+	// since its last success; it drives the re-probe backoff, so exposing it is
+	// what lets an operator tell "first retry" apart from "hourly dead key".
+	ExhaustedStreak int `json:"exhaustedStreak"`
 }
 
 type PoolSnapshot struct {
@@ -36,7 +45,7 @@ type PoolSnapshot struct {
 	// NextReenable is the earliest disabledUntil across the pool (zero when no
 	// key is disabled). Clients use it to answer "when does this come back?"
 	// without walking the key list.
-	NextReenable time.Time     `json:"nextReenable,omitempty"`
+	NextReenable time.Time     `json:"nextReenable,omitzero"`
 	Keys         []keySnapshot `json:"keys"`
 }
 
@@ -64,6 +73,11 @@ type KeyPool struct {
 	// success in between. It drives the re-probe backoff: a reset-boundary lag
 	// (streak 1) retries in minutes, a genuinely dead key backs off to the cap.
 	exhaustedStreak []int
+	// measured[i] is true when this pool's balance comes from an upstream read
+	// (tavily/firecrawl/apify) rather than local accounting (exa, finance daily
+	// budgets). Only measured balances can be stale-low, so only they get the
+	// "a 200 proves you usable" correction in RecordSuccess.
+	measured []bool
 	// remainingCredits[i] is the last known credit balance for key i. Unknown
 	// until the first refresh; math.MaxInt64 means "unmeasured, assume plenty".
 	remainingCredits []int64
@@ -92,6 +106,7 @@ func NewKeyPool(keys []string) *KeyPool {
 		disabledAt:       make([]time.Time, len(keys)),
 		gen:              make([]uint64, len(keys)),
 		exhaustedStreak:  make([]int, len(keys)),
+		measured:         make([]bool, len(keys)),
 		remainingCredits: make([]int64, len(keys)),
 		cooldownUntil:    make([]time.Time, len(keys)),
 		inFlight:         make([]int, len(keys)),
@@ -101,6 +116,16 @@ func NewKeyPool(keys []string) *KeyPool {
 		p.remainingCredits[i] = math.MaxInt64 // unmeasured
 	}
 	return p
+}
+
+// SetMeasured declares that this pool's balances are READ from upstream (not
+// accounted locally), enabling the stale-low correction in RecordSuccess.
+func (p *KeyPool) SetMeasured(on bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.measured {
+		p.measured[i] = on
+	}
 }
 
 // SetThresholds configures the low (switch-off) and stop (refuse-requests)
@@ -359,6 +384,15 @@ func (p *KeyPool) RecordSuccess(index int) {
 		if index < len(p.exhaustedStreak) {
 			p.exhaustedStreak[index] = 0
 		}
+		// A 200 from upstream proves the key is usable RIGHT NOW, so a measured
+		// balance below the stop threshold is a stale /usage reading (they lag
+		// by hours). Without this, the stale value pins the key below
+		// stopThreshold in currentLocked and only the 24h daily refresh can
+		// bring it back - a full-day outage of keys that are actually fine.
+		if p.measured[index] && index < len(p.remainingCredits) &&
+			p.remainingCredits[index] != math.MaxInt64 && p.remainingCredits[index] < p.stopThreshold {
+			p.remainingCredits[index] = math.MaxInt64 // unmeasured, assume plenty
+		}
 	}
 }
 
@@ -491,6 +525,20 @@ func (p *KeyPool) DisableWithReason(index int, until time.Time, reason string) {
 	if index < 0 || index >= len(p.keys) {
 		return
 	}
+	// Idempotent: a concurrent burst of requests can all get 432 for the same
+	// key (Tavily has no per-key concurrency slot), and each one calling
+	// disableUntilReset would ratchet exhaustedStreak several times inside one
+	// second, jumping the 15m first re-probe straight to the 2h ceiling and
+	// defeating the backoff it is supposed to drive. Only a real transition
+	// into "disabled" counts as a new consecutive rejection, and a shorter
+	// deadline never overwrites a longer one.
+	if p.disabled[index] {
+		if until.After(p.disabledUntil[index]) {
+			p.disabledUntil[index] = until
+			p.disabledReason[index] = reason
+		}
+		return
+	}
 	p.disabled[index] = true
 	p.disabledUntil[index] = until
 	p.disabledReason[index] = reason
@@ -590,6 +638,7 @@ func (p *KeyPool) Snapshot() PoolSnapshot {
 				next = p.disabledUntil[i]
 			}
 		}
+		ks.ExhaustedStreak = p.exhaustedStreak[i]
 		rc := p.remainingCredits[i]
 		if rc == math.MaxInt64 {
 			ks.RemainingCredits = -1 // signal "unmeasured" to clients

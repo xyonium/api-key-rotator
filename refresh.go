@@ -56,22 +56,7 @@ func NewRefresher(p *Profile, client *http.Client, cfg Config, log *logger) *Ref
 // OnSwitch refreshes the key we rotated off (fromIdx) and onto (toIdx) in the
 // background. Called by the rotator whenever it advances to a different key.
 func (r *Refresher) OnSwitch(fromIdx, toIdx int) {
-	if r == nil {
-		return
-	}
-	go func() {
-		// Skip keys that are already disabled: DisableWithReason pins their
-		// balance to 0 and SetCreditsIfGeneration refuses the write anyway, so
-		// the fetch would cost a /usage call (Tavily budgets 10 per 10 minutes)
-		// and change nothing. The rotated-off key is disabled in this very
-		// branch of the caller, which is the common case for 432/402.
-		if fromIdx >= 0 && fromIdx < len(r.keys) && !r.disabledNow(fromIdx) {
-			r.refreshOne(fromIdx)
-		}
-		if toIdx >= 0 && toIdx < len(r.keys) && toIdx != fromIdx && !r.disabledNow(toIdx) {
-			r.refreshOne(toIdx)
-		}
-	}()
+	r.refreshBoth(fromIdx, toIdx)
 }
 
 // lowMark is the predicted-balance level below which MaybeRefreshLow kicks in.
@@ -221,11 +206,28 @@ func (r *Refresher) OnSwitchReason(fromIdx, toIdx, status int) {
 	if !balanceMayHaveChanged(status) {
 		return
 	}
+	r.refreshBoth(fromIdx, toIdx)
+}
+
+// refreshBoth refreshes the two keys involved in a rotation, skipping keys that
+// are already credit-disabled.
+//
+// Why skip: DisableWithReason pins a disabled key's balance to 0 and
+// SetCreditsIfGeneration refuses the write anyway, so the fetch costs a /usage
+// call and changes nothing. That matters because Tavily budgets /usage at 10
+// requests per 10 MINUTES: the rotated-OFF side of every credit rejection is
+// disabled by the time this runs (that is the whole point of the rotation), so
+// refreshing it anyway is pure waste - exactly how the 2026-08-28 storm burned
+// the budget.
+func (r *Refresher) refreshBoth(fromIdx, toIdx int) {
+	if r == nil {
+		return
+	}
 	go func() {
-		if fromIdx >= 0 && fromIdx < len(r.keys) {
+		if fromIdx >= 0 && fromIdx < len(r.keys) && !r.disabledNow(fromIdx) {
 			r.refreshOne(fromIdx)
 		}
-		if toIdx >= 0 && toIdx < len(r.keys) && toIdx != fromIdx {
+		if toIdx >= 0 && toIdx < len(r.keys) && toIdx != fromIdx && !r.disabledNow(toIdx) {
 			r.refreshOne(toIdx)
 		}
 	}()

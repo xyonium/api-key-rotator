@@ -72,7 +72,12 @@ func buildServer() (*http.Server, error) {
 		"lowCreditThreshold", cfg.LowCreditThreshold,
 		"stopCreditThreshold", cfg.StopCreditThreshold,
 		"creditRefreshSec", cfg.CreditRefreshSec,
+		"creditResetUTCOffset", cfg.CreditResetUTCOffset,
+		"creditDisableRecheckSec", cfg.CreditRecheckBaseSec,
 		"creditDisableMaxSec", cfg.CreditDisableMaxSec,
+		// The guess itself, so an operator can see which instant the timezone
+		// knob actually produces without reading the code.
+		"creditResetGuess", fallbackReset(time.Now().UTC(), cfg.CreditResetDay, cfg.CreditResetUTCOffset).Format(time.RFC3339),
 		"fcMaxConcurrentPerKey", cfg.FirecrawlMaxConcurrentPerKey,
 		"fcConcurrencySaturation", cfg.FirecrawlConcurrencySaturation,
 		"fcConcurrencyQueueMs", cfg.FirecrawlConcurrencyQueueMs,

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -326,7 +328,34 @@ func TestReenableDueAtMost_CanaryOrder(t *testing.T) {
 }
 
 // /status must answer "why and until when", which the incident lacked.
-func TestStatus_ShowsDisableReasonAndNextReenable(t *testing.T) {
+// /status must describe a HEALTHY pool without inventing instants, and a
+// disabled one with exact ones.
+//
+// The previous version of this test only asserted the substrings existed, so it
+// passed while every healthy key serialised "disabledUntil":"0001-01-01T00...Z"
+// and every healthy pool reported a nextReenable in year 1 - because Go's
+// omitempty does not drop struct zero values. A "field is present" assertion is
+// not a contract assertion; these are parsed values.
+func TestStatus_OmitsDisableFieldsWhenHealthy(t *testing.T) {
+	fc := NewKeyPool([]string{"fc-efgh"})
+	fc.SetThresholds(10, 2)
+	profiles := []*Profile{{Name: "firecrawl", pool: fc}}
+
+	w := httptest.NewRecorder()
+	statusHandler(profiles)(w, httptest.NewRequest("GET", "/status", nil))
+	body := w.Body.String()
+
+	if contains(body, "0001-01-01") {
+		t.Fatalf("/status leaked a zero time for a healthy pool: %s", body)
+	}
+	for _, banned := range []string{`"nextReenable"`, `"disabledUntil"`, `"disabledAt"`} {
+		if contains(body, banned) {
+			t.Fatalf("/status included %s for a healthy pool: %s", banned, body)
+		}
+	}
+}
+
+func TestStatus_ShowsExactDisableValues(t *testing.T) {
 	pool := NewKeyPool([]string{"tv-abcd"})
 	pool.SetThresholds(10, 2)
 	until := time.Now().UTC().Add(30 * time.Minute).Truncate(time.Second)
@@ -339,11 +368,39 @@ func TestStatus_ShowsDisableReasonAndNextReenable(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	statusHandler(profiles)(w, httptest.NewRequest("GET", "/status", nil))
-	body := w.Body.String()
-	for _, want := range []string{`"disabledReason":"credit:fallback_capped"`, `"nextReenable"`, `"disabledAt"`} {
-		if !contains(body, want) {
-			t.Fatalf("/status body missing %s: %s", want, body)
-		}
+
+	var got struct {
+		Profiles map[string]struct {
+			NextReenable string `json:"nextReenable"`
+			Keys         []struct {
+				Disabled       bool   `json:"disabled"`
+				DisabledUntil  string `json:"disabledUntil"`
+				DisabledAt     string `json:"disabledAt"`
+				DisabledReason string `json:"disabledReason"`
+				Exhausted      int    `json:"exhaustedStreak"`
+			} `json:"keys"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("bad JSON: %v (%s)", err, w.Body.String())
+	}
+	tv := got.Profiles["tavily"]
+	if want := until.Format(time.RFC3339); tv.NextReenable != want {
+		t.Fatalf("nextReenable = %q, want %q", tv.NextReenable, want)
+	}
+	k := tv.Keys[0]
+	if !k.Disabled || k.DisabledUntil != until.Format(time.RFC3339) || k.DisabledReason != "credit:fallback_capped" {
+		t.Fatalf("disabled key = %+v, want until=%v reason=credit:fallback_capped", k, until)
+	}
+	if _, err := time.Parse(time.RFC3339, k.DisabledAt); err != nil {
+		t.Fatalf("disabledAt = %q, want a parseable timestamp: %v", k.DisabledAt, err)
+	}
+	if k.Exhausted != 1 {
+		t.Fatalf("exhaustedStreak = %d, want 1", k.Exhausted)
+	}
+	// The healthy profile must still carry no disable fields.
+	if fcProfile := got.Profiles["firecrawl"]; fcProfile.NextReenable != "" {
+		t.Fatalf("healthy pool nextReenable = %q, want empty", fcProfile.NextReenable)
 	}
 }
 
@@ -413,5 +470,191 @@ func TestDisableUntilReset_TimezoneAlonePreventsMonthLock(t *testing.T) {
 		if until.Sub(now) > 24*time.Hour {
 			t.Fatalf("cap=%v: locked for %v, want out within a day", cap, until.Sub(now))
 		}
+	}
+}
+
+// A stale /usage reading must not strand a key that upstream just served.
+//
+// /usage lags by hours (measured 2026-12-01: usage from ~09:00Z only appeared at
+// ~16:5xZ). After a monthly rollover the lagging counter can still report the
+// PREVIOUS month's exhausted balance, so a freshly re-enabled key measures as
+// "0 remaining" while /search happily returns 200. Without a correction the key
+// sits below stopThreshold in currentLocked and nobody re-measures it - the
+// daily refresh that would fix it is itself postponed by the measurement - so a
+// pool of perfectly healthy keys stays dark for up to 24h.
+func TestKeyPool_SuccessClearsStaleLowBalance(t *testing.T) {
+	for _, measured := range []bool{true, false} {
+		p := NewKeyPool([]string{"tv-a"})
+		p.SetThresholds(10, 2)
+		p.SetMeasured(measured)
+		p.SetCredits(0, 0) // stale reading: previous month's exhaustion
+
+		if idx, _ := p.Current(); idx >= 0 {
+			t.Fatalf("measured=%v: key below stop threshold must not be selected", measured)
+		}
+		p.RecordSuccess(0)
+		idx, _ := p.Current()
+		if measured {
+			if idx != 0 {
+				t.Fatalf("measured=true: a 200 must clear the stale balance, Current() = %d", idx)
+			}
+		} else if idx >= 0 {
+			// Locally-accounted balances (exa/finance) are authoritative: a
+			// success must NOT resurrect a key whose budget is spent.
+			t.Fatalf("measured=false: local accounting must stay authoritative, got idx %d", idx)
+		}
+	}
+}
+
+// CREDIT_DISABLE_MAX_SEC=0 is documented as the rollback switch ("trust the
+// guessed reset day"). It must actually restore that behaviour: an accidental
+// `if window > 0` kept the capped path alive, so setting 0 produced a
+// 64*base window instead of the legacy month.
+func TestDisableUntilReset_LegacyZeroCapTrustsGuess(t *testing.T) {
+	now := time.Date(2026, 12, 1, 1, 12, 59, 0, time.UTC)
+	pool := NewKeyPool([]string{"tv-a"})
+	pool.SetThresholds(10, 2)
+	p := &Profile{
+		Name: "tavily", CreditResetDay: 1, CreditResetUTCOffset: 0,
+		CreditRecheckBase: 15 * time.Minute, CreditDisableMax: 0, pool: pool,
+	}
+	until, source := disableUntilReset(p, nil, 0, "tv-a", now, newLogger("error"))
+	if source != "fallback" {
+		t.Fatalf("source = %q, want fallback (legacy must not cap)", source)
+	}
+	if want := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC); !until.Equal(want) {
+		t.Fatalf("until = %v, want %v (legacy trusts the guessed reset day)", until, want)
+	}
+}
+
+// CREDIT_RESET_DAY=31 in a short month must clamp to the last day instead of
+// normalising forward into the NEXT month (Go's time.Date turns Feb 31 into
+// Mar 3), which would silently skip a reset window.
+func TestFallbackReset_ClampsToMonthEnd(t *testing.T) {
+	loc := time.UTC
+	// Non-leap February, evaluated from Jan 31 -> the February reset is Feb 28.
+	now := time.Date(2027, 1, 31, 13, 0, 0, 0, loc)
+	got := fallbackReset(now, 31, 0)
+	if want := time.Date(2027, 2, 28, 0, 0, 0, 0, loc); !got.Equal(want) {
+		t.Fatalf("fallbackReset(31) = %v, want %v (clamped to Feb 28)", got, want)
+	}
+	// From Feb 1 the same day-31 request must land on Feb 28, not Mar 3.
+	got = fallbackReset(time.Date(2027, 2, 1, 0, 0, 0, 0, loc), 31, 0)
+	if want := time.Date(2027, 2, 28, 0, 0, 0, 0, loc); !got.Equal(want) {
+		t.Fatalf("fallbackReset(31) from Feb 1 = %v, want %v", got, want)
+	}
+}
+
+// A concurrent burst of 432s on the SAME key must not ratchet the backoff: the
+// pool has no per-key concurrency slot, so several requests can be rejected at
+// once, and each one must not count as a new consecutive exhaustion.
+func TestKeyPool_DisableIsIdempotent(t *testing.T) {
+	p := NewKeyPool([]string{"tv-a"})
+	p.SetThresholds(10, 2)
+	first := time.Now().Add(15 * time.Minute)
+	p.DisableWithReason(0, first, "credit:fallback_capped")
+	for i := 0; i < 5; i++ {
+		p.DisableWithReason(0, time.Now().Add(time.Minute), "credit:fallback_capped")
+	}
+	if got := p.ExhaustedStreak(0); got != 1 {
+		t.Fatalf("streak = %d, want 1 (a burst is one rejection, not six)", got)
+	}
+	if k := p.Snapshot().Keys[0]; !k.DisabledUntil.Equal(first) {
+		t.Fatalf("disabledUntil = %v, want the longer deadline %v", k.DisabledUntil, first)
+	}
+}
+
+// Both new knobs must reach every profile: a missed copy silently falls back to
+// zero values, which disables the ceiling (month-long lock) or the timezone fix.
+func TestBuildProfiles_AllCreditKnobsPropagate(t *testing.T) {
+	t.Setenv("FIRECRAWL_API_KEYS", "fc-a")
+	t.Setenv("TAVILY_API_KEYS", "tv-a")
+	t.Setenv("APIFY_API_KEYS", "ap-a")
+	t.Setenv("EXA_API_KEYS", "ex-a")
+	t.Setenv("FMP_API_KEYS", "fmp-a")
+	t.Setenv("ALPHAVANTAGE_API_KEYS", "av-a")
+	t.Setenv("MARKETAUX_API_KEYS", "mx-a")
+	t.Setenv("CREDIT_RESET_UTC_OFFSET_HOURS", "5")
+	t.Setenv("CREDIT_DISABLE_RECHECK_SEC", "300")
+	t.Setenv("CREDIT_DISABLE_MAX_SEC", "600")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	profiles := buildProfiles(cfg)
+	if len(profiles) != 7 {
+		t.Fatalf("got %d profiles, want 7", len(profiles))
+	}
+	for _, p := range profiles {
+		if p.CreditResetUTCOffset != 5 {
+			t.Fatalf("profile %q offset = %d, want 5", p.Name, p.CreditResetUTCOffset)
+		}
+		if p.CreditRecheckBase != 5*time.Minute {
+			t.Fatalf("profile %q recheck = %v, want 5m", p.Name, p.CreditRecheckBase)
+		}
+		if p.CreditDisableMax != 10*time.Minute {
+			t.Fatalf("profile %q max = %v, want 10m", p.Name, p.CreditDisableMax)
+		}
+	}
+}
+
+func TestLoadConfig_newCreditKnobValidation(t *testing.T) {
+	cases := []struct{ env, val string }{
+		{"CREDIT_RESET_UTC_OFFSET_HOURS", "-13"},
+		{"CREDIT_RESET_UTC_OFFSET_HOURS", "15"},
+		{"CREDIT_DISABLE_RECHECK_SEC", "59"},
+		{"CREDIT_DISABLE_MAX_SEC", "9999999999"},
+	}
+	for _, tc := range cases {
+		t.Setenv("FIRECRAWL_API_KEYS", "fc-a")
+		t.Setenv(tc.env, tc.val)
+		if _, err := LoadConfig(); err == nil {
+			t.Fatalf("%s=%s should be rejected", tc.env, tc.val)
+		}
+	}
+	// recheck above the ceiling must be rejected too.
+	t.Setenv("FIRECRAWL_API_KEYS", "fc-a")
+	t.Setenv("CREDIT_DISABLE_MAX_SEC", "600")
+	t.Setenv("CREDIT_DISABLE_RECHECK_SEC", "601")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("recheck > max should be rejected")
+	}
+}
+
+// A 432 on a key disables it, so by the time OnSwitchReason runs, the
+// rotated-OFF side is already disabled and re-reading its balance buys nothing
+// while spending Tavily's /usage budget (10 requests / 10 minutes). The guard
+// used to live in OnSwitch, which no caller invokes - i.e. the optimisation was
+// documented, dead, and the storm it was meant to prevent was still live.
+func TestRefresher_OnSwitchReason_SkipsDisabledKey(t *testing.T) {
+	var usageHits int32
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&usageHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"key":{"usage":0,"limit":null},"account":{"plan_usage":0,"plan_limit":1000}}`))
+	}))
+	defer fake.Close()
+
+	pool := NewKeyPool([]string{"tv-a", "tv-b"})
+	pool.SetThresholds(10, 2)
+	p := &Profile{
+		Name: "tavily", RoutePrefix: "/tavily", Upstream: fake.URL,
+		UpstreamHost: httptestURLHost(fake.URL), CreditResetDay: 1, pool: pool,
+	}
+	r := NewRefresher(p, fake.Client(), Config{}, newLogger("error"))
+
+	pool.DisableWithReason(0, time.Now().Add(time.Hour), "credit:fallback_capped")
+	r.OnSwitchReason(0, 1, 432)
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && atomic.LoadInt32(&usageHits) == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	// Only the enabled key (index 1) may be refreshed: exactly one /usage call.
+	if got := atomic.LoadInt32(&usageHits); got != 1 {
+		t.Fatalf("/usage hits = %d, want 1 (the disabled key must not be refreshed)", got)
 	}
 }

@@ -74,6 +74,7 @@ type Profile struct {
 func buildProfiles(cfg Config) []*Profile {
 	fcPool := NewKeyPool(cfg.APIKeys)
 	fcPool.SetThresholds(cfg.LowCreditThreshold, cfg.StopCreditThreshold)
+	fcPool.SetMeasured(true)
 	fcPool.SetMaxConcurrent(cfg.FirecrawlMaxConcurrentPerKey)
 	profiles := []*Profile{{
 		Name:           "firecrawl",
@@ -94,6 +95,7 @@ func buildProfiles(cfg Config) []*Profile {
 	if len(cfg.Tavily.APIKeys) > 0 {
 		tvPool := NewKeyPool(cfg.Tavily.APIKeys)
 		tvPool.SetThresholds(cfg.Tavily.LowCredit, cfg.Tavily.StopCredit)
+		tvPool.SetMeasured(true)
 		host := cfg.Tavily.Upstream
 		if i := strings.Index(host, "://"); i >= 0 {
 			host = host[i+3:]
@@ -153,6 +155,7 @@ func buildProfiles(cfg Config) []*Profile {
 		apPool := NewKeyPool(cfg.Apify.APIKeys)
 		// Apify credits are tracked in CENTS so sub-dollar stop thresholds are exact.
 		apPool.SetThresholds(cfg.Apify.LowCreditCents, cfg.Apify.StopCreditCents)
+		apPool.SetMeasured(true)
 		host := cfg.Apify.Upstream
 		if i := strings.Index(host, "://"); i >= 0 {
 			host = host[i+3:]
