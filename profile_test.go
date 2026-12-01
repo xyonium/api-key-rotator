@@ -460,12 +460,19 @@ func TestBuildProfiles_withApify(t *testing.T) {
 // key until the REAL usage-cycle end (from /v2/users/me/limits), not the
 // CREDIT_RESET_DAY fallback.
 func TestApifyDisable_UsesBillingPeriodEnd(t *testing.T) {
+	// The cycle end MUST be relative to now: a hard-coded 2026-10-15 was in the
+	// past by the time CI ran, disableUntilReset rejected the stale timestamp
+	// and silently fell back to CREDIT_RESET_DAY, so the test rotted into
+	// "assert day 15 of the fallback" and then failed outright. Day 15 is
+	// deliberately != CREDIT_RESET_DAY (1) so a fallback cannot masquerade as
+	// the real end.
+	wantEnd := time.Now().UTC().AddDate(0, 0, 20).Truncate(time.Second)
 	apifyFake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/v2/users/me/limits" {
-			// Cycle ends Sep 1; CREDIT_RESET_DAY is 1, so fallback would also be
-			// day 1 - use day 15 to distinguish "real endAt" from "fallback".
-			_, _ = w.Write([]byte(`{"data":{"monthlyUsageCycle":{"startAt":"2026-09-15T00:00:00.000Z","endAt":"2026-10-15T23:59:59.999Z"},"limits":{"maxMonthlyUsageUsd":0},"current":{"monthlyUsageUsd":5.0}}}`))
+			_, _ = w.Write([]byte(`{"data":{"monthlyUsageCycle":{"startAt":"` +
+				wantEnd.AddDate(0, 0, -30).Format(time.RFC3339) + `","endAt":"` +
+				wantEnd.Format(time.RFC3339) + `"},"limits":{"maxMonthlyUsageUsd":0},"current":{"monthlyUsageUsd":5.0}}}`))
 			return
 		}
 		w.WriteHeader(402) // actor endpoint: payment required
@@ -486,8 +493,9 @@ func TestApifyDisable_UsesBillingPeriodEnd(t *testing.T) {
 	if !k.Disabled {
 		t.Fatal("key should be disabled after 402")
 	}
-	if k.DisabledUntil.Day() != 15 {
-		t.Fatalf("DisabledUntil = %v, want day 15 (real monthlyUsageCycle.endAt), not CREDIT_RESET_DAY fallback", k.DisabledUntil)
+	// A REAL billing-period end must never be shortened by the fallback cap.
+	if !k.DisabledUntil.Equal(wantEnd) {
+		t.Fatalf("DisabledUntil = %v, want the real monthlyUsageCycle.endAt %v (not the CREDIT_RESET_DAY fallback, not a capped guess)", k.DisabledUntil, wantEnd)
 	}
 }
 

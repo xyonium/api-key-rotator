@@ -403,11 +403,19 @@ func tavilyRemaining(keyUsage, keyLimit, planUsage, planLimit, paygoUsage, paygo
 // applies it to the profile's pool. Returns the fetched remaining credits
 // (-1 if the call failed).
 func refreshKey(p *Profile, client *http.Client, index int, key string, log *logger) int64 {
+	// Capture the key's state generation BEFORE the (multi-second, retried)
+	// fetch. If the key is disabled or re-enabled while we're in flight, the
+	// balance we observed describes a state that no longer exists and must not
+	// be published: it would either make a disabled key look rich or resurrect
+	// a just-re-disabled one with a stale balance.
+	gen := p.pool.Generation(index)
 	u := fetchUsageFor(p, client, key, log)
 	if !u.ok {
 		return -1
 	}
-	p.pool.SetCredits(index, u.remaining)
+	if !p.pool.SetCreditsIfGeneration(index, u.remaining, gen) {
+		return -1
+	}
 	return u.remaining
 }
 
@@ -425,19 +433,42 @@ func hasPeriodEnd(name string) bool {
 	return true
 }
 
-// disableUntilReset disables key index in the profile's pool. Firecrawl keys
-// reset at their real billing-period end when available, and Apify keys at
-// their real monthlyUsageCycle.endAt; Tavily and Exa expose no period end, so
-// they always use the CREDIT_RESET_DAY fallback (as does any profile whose
-// usage fetch fails to return a period end).
-func disableUntilReset(p *Profile, client *http.Client, index int, key string, now time.Time, log *logger) {
-	fallback := fallbackReset(now, p.CreditResetDay)
-	reset := fallback
+// disableUntilReset disables key index in the profile's pool and returns the
+// instant plus a short source tag for the log/status ("period_end",
+// "fallback", "fallback_capped").
+//
+// Two VERY different reset instants live in this function:
+//
+//   - period_end: the provider told us when billing resets (Firecrawl's
+//     billingPeriodEnd, Apify's monthlyUsageCycle.endAt). That is authoritative
+//     and is NEVER shortened - a key that is genuinely out until the 20th stays
+//     out until the 20th.
+//   - fallback: nobody told us, so we GUESS "next CREDIT_RESET_DAY at 00:00Z".
+//     A guess must never be trusted for a month: on 2026-12-01T01:12:59Z the
+//     guess rolled to 2027-01-01 and took the whole Tavily pool offline for a
+//     month after an upstream 432 that was really a reset-boundary lag (the
+//     keys were verified healthy and served 200s minutes later).
+//
+// So only the guess is capped (CreditDisableMax, default 1h): a possibly
+// exhausted key is re-probed hourly instead of being written off until next
+// month. Real exhaustion simply 432s again and the cap re-applies.
+func disableUntilReset(p *Profile, client *http.Client, index int, key string, now time.Time, log *logger) (time.Time, string) {
+	reset, source := fallbackReset(now, p.CreditResetDay), "fallback"
 	if hasPeriodEnd(p.Name) {
 		u := fetchUsageFor(p, client, key, log)
+		// A period end in the past means the provider's own billing data is
+		// stale (or the fake in a test is). Refuse it: fell back to the guess
+		// rather than disabling a key with an already-expired deadline, which
+		// the reset loop would re-enable immediately and then thrash.
 		if u.ok && u.hasEnd && !u.periodEnd.Before(now) && !u.periodEnd.After(now.AddDate(1, 0, 0)) {
-			reset = u.periodEnd
+			reset, source = u.periodEnd, "period_end"
 		}
 	}
-	p.pool.Disable(index, reset)
+	if source == "fallback" && p.CreditDisableMax > 0 {
+		if capT := now.Add(p.CreditDisableMax); capT.Before(reset) {
+			reset, source = capT, "fallback_capped"
+		}
+	}
+	p.pool.DisableWithReason(index, reset, "credit:"+source)
+	return reset, source
 }

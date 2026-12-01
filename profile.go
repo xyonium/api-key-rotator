@@ -17,7 +17,11 @@ type Profile struct {
 	Upstream       string
 	UpstreamHost   string
 	CreditResetDay int
-	RewriteNext    bool // rewrite "next" pagination URLs (firecrawl only)
+	// CreditDisableMax caps how long a key may be disabled on a GUESSED reset
+	// instant (CREDIT_RESET_DAY fallback). 0 = legacy (trust the guess up to a
+	// month). Real provider billing-period ends are never capped.
+	CreditDisableMax time.Duration
+	RewriteNext      bool // rewrite "next" pagination URLs (firecrawl only)
 	// KeepPrefix forwards the matched RoutePrefix as part of the upstream path
 	// instead of stripping it. No built-in profile sets this (apify stripped
 	// /apify as of the 2026-09 prefix migration); it only kicks in when an
@@ -68,6 +72,7 @@ func buildProfiles(cfg Config) []*Profile {
 		Upstream:       cfg.Upstream,
 		UpstreamHost:   cfg.UpstreamHost,
 		CreditResetDay: cfg.CreditResetDay,
+			CreditDisableMax: cfg.CreditDisableMax,
 		RewriteNext:    true,
 		ConcurrencySaturation: cfg.FirecrawlConcurrencySaturation,
 		ConcurrencyQueue:      time.Duration(cfg.FirecrawlConcurrencyQueueMs) * time.Millisecond,
@@ -88,6 +93,7 @@ func buildProfiles(cfg Config) []*Profile {
 			Upstream:       cfg.Tavily.Upstream,
 			UpstreamHost:   host,
 			CreditResetDay: cfg.CreditResetDay,
+			CreditDisableMax: cfg.CreditDisableMax,
 			RewriteNext:    false,
 			// Tavily's 403 is an AWS-edge block of the egress IP (bare HTML from
 			// awselb/2.0), not a key rejection. Without this budget the full
@@ -121,6 +127,7 @@ func buildProfiles(cfg Config) []*Profile {
 			Upstream:       cfg.Exa.Upstream,
 			UpstreamHost:   host,
 			CreditResetDay: cfg.CreditResetDay,
+			CreditDisableMax: cfg.CreditDisableMax,
 			RewriteNext:    false, // Exa search returns no "next" and embeds no upstream URLs
 			AuthHeader:     "x-api-key",
 			pool:           exPool,
@@ -141,6 +148,7 @@ func buildProfiles(cfg Config) []*Profile {
 			Upstream:           cfg.Apify.Upstream,
 			UpstreamHost:       host,
 			CreditResetDay:     cfg.CreditResetDay,
+			CreditDisableMax:   cfg.CreditDisableMax,
 			RewriteNext:        false,
 			// Prefix is stripped: callers hit /apify/v2/acts/... and the
 			// upstream receives /v2/acts/... (as of the 2026-09 migration the
@@ -172,6 +180,7 @@ func buildProfiles(cfg Config) []*Profile {
 			Upstream:       cfg.FMP.Upstream,
 			UpstreamHost:   host,
 			CreditResetDay: cfg.CreditResetDay,
+			CreditDisableMax: cfg.CreditDisableMax,
 			AuthQueryParam: "apikey",
 			pool:           fPool,
 		})
@@ -193,6 +202,7 @@ func buildProfiles(cfg Config) []*Profile {
 			Upstream:       cfg.AlphaVantage.Upstream,
 			UpstreamHost:   host,
 			CreditResetDay: cfg.CreditResetDay,
+			CreditDisableMax: cfg.CreditDisableMax,
 			AuthQueryParam: "apikey",
 			pool:           aPool,
 		})
@@ -214,6 +224,7 @@ func buildProfiles(cfg Config) []*Profile {
 			Upstream:       cfg.Marketaux.Upstream,
 			UpstreamHost:   host,
 			CreditResetDay: cfg.CreditResetDay,
+			CreditDisableMax: cfg.CreditDisableMax,
 			AuthQueryParam: "api_token",
 			pool:           mPool,
 		})

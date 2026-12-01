@@ -72,6 +72,7 @@ func buildServer() (*http.Server, error) {
 		"lowCreditThreshold", cfg.LowCreditThreshold,
 		"stopCreditThreshold", cfg.StopCreditThreshold,
 		"creditRefreshSec", cfg.CreditRefreshSec,
+		"creditDisableMaxSec", cfg.CreditDisableMaxSec,
 		"fcMaxConcurrentPerKey", cfg.FirecrawlMaxConcurrentPerKey,
 		"fcConcurrencySaturation", cfg.FirecrawlConcurrencySaturation,
 		"fcConcurrencyQueueMs", cfg.FirecrawlConcurrencyQueueMs,
@@ -90,7 +91,11 @@ func resetLoop(pool *KeyPool, log *logger) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for range ticker.C {
-		if n := pool.ReenableDue(time.Now().UTC()); n > 0 {
+		// Release at most one key per tick. Every re-enabled key is measured on
+		// its next use (plus up to two /usage checks after a 432), and Tavily
+		// allows 10 /usage calls per 10 minutes, so un-capping this burst is
+		// what turned a pool-wide re-enable into the 2026-08-28 403/429 storm.
+		if n := pool.ReenableDueAtMost(time.Now().UTC(), 1); n > 0 {
 			log.info("re-enabled credit-disabled keys", "count", n)
 		}
 	}

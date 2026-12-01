@@ -22,6 +22,8 @@ type Config struct {
 	UpstreamProxy string
 	LogLevel      string
 	CreditResetDay      int   // fallback reset day-of-month when /v2/team/credit-usage is unreachable; 1-31
+	CreditDisableMaxSec int           // cap on a GUESSED (fallback) disable window; 0 = legacy (until the guessed reset day)
+	CreditDisableMax    time.Duration // CreditDisableMaxSec as a Duration, propagated to every Profile
 	LowCreditThreshold  int64 // a measured key at/below this gets refreshed more often; selection is credit-maximizing so a below-low key only serves when it is the richest usable one (default 10)
 	StopCreditThreshold int64 // hard floor: a key below this never serves; 503 when every key is below it (default 2)
 	CreditRefreshSec    int   // seconds between background remainingCredits refreshes (default 300)
@@ -259,6 +261,20 @@ func LoadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("CREDIT_REFRESH_INTERVAL must be >= 10s, got %d", refreshSec)
 	}
 
+	// CREDIT_DISABLE_MAX_SEC caps only the GUESSED reset instant (the
+	// CREDIT_RESET_DAY fallback). A key is otherwise written off until its next
+	// monthly reset, which on 2026-12-01 turned a reset-boundary 432 into a
+	// month-long outage. 0 keeps the old behaviour as a rollback switch.
+	// Values between 1 and 59 are rejected: resetLoop only ticks once a minute,
+	// so anything smaller is "retry every request" with extra steps.
+	disableMaxSec, err := envInt("CREDIT_DISABLE_MAX_SEC", 3600)
+	if err != nil {
+		return Config{}, err
+	}
+	if disableMaxSec < 0 || (disableMaxSec > 0 && disableMaxSec < 60) {
+		return Config{}, fmt.Errorf("CREDIT_DISABLE_MAX_SEC must be 0 (legacy: disable until the guessed reset day) or >= 60, got %d", disableMaxSec)
+	}
+
 	proxyStr := strings.TrimSpace(os.Getenv("UPSTREAM_PROXY"))
 	if proxyStr != "" {
 		pu, err := url.Parse(proxyStr)
@@ -363,6 +379,8 @@ func LoadConfig() (Config, error) {
 		LowCreditThreshold: lowCredit,
 		StopCreditThreshold: stopCredit,
 		CreditRefreshSec:   refreshSec,
+		CreditDisableMaxSec: disableMaxSec,
+		CreditDisableMax:    time.Duration(disableMaxSec) * time.Second,
 		FirecrawlMaxConcurrentPerKey:   maxConc,
 		FirecrawlConcurrencySaturation: saturation,
 		FirecrawlConcurrencyQueueMs:    queueMs,

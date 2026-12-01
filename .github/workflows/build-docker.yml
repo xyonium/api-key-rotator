@@ -11,7 +11,31 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Tests run BEFORE the image is built: the workflow previously only built,
+  # so a rotted test (TestApifyDisable_UsesBillingPeriodEnd asserted on an
+  # absolute 2026-10-15 cycle end that went stale) could never fail CI.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -count=1 ./...
+
+      - name: go test -race (key rotation concurrency)
+        run: go test -race -count=1 -run 'TestKeyPool|TestReenableDue|TestRotator' ./...
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

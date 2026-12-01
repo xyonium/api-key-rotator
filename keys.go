@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,17 +20,23 @@ type keyStat struct {
 }
 
 type keySnapshot struct {
-	Index           int       `json:"index"`
-	Last4           string    `json:"last4"`
-	Stats           keyStat   `json:"stats"`
-	Disabled        bool      `json:"disabled"`
-	DisabledUntil   time.Time `json:"disabledUntil,omitempty"`
-	RemainingCredits int64    `json:"remainingCredits"`
+	Index            int       `json:"index"`
+	Last4            string    `json:"last4"`
+	Stats            keyStat   `json:"stats"`
+	Disabled         bool      `json:"disabled"`
+	DisabledUntil    time.Time `json:"disabledUntil,omitempty"`
+	DisabledReason   string    `json:"disabledReason,omitempty"`
+	DisabledAt       time.Time `json:"disabledAt,omitempty"`
+	RemainingCredits int64     `json:"remainingCredits"`
 }
 
 type PoolSnapshot struct {
 	PoolSize     int           `json:"poolSize"`
 	CurrentIndex int           `json:"currentIndex"`
+	// NextReenable is the earliest disabledUntil across the pool (zero when no
+	// key is disabled). Clients use it to answer "when does this come back?"
+	// without walking the key list.
+	NextReenable time.Time     `json:"nextReenable,omitempty"`
 	Keys         []keySnapshot `json:"keys"`
 }
 
@@ -41,8 +48,18 @@ type KeyPool struct {
 	// disabled[i] is true when key i is credit-exhausted until resetDay.
 	// Rate-limit (429) and auth (401/403) do NOT disable - they are transient
 	// or global and disabling would take a good key offline.
-	disabled      []bool
-	disabledUntil []time.Time
+	disabled       []bool
+	disabledUntil  []time.Time
+	disabledReason []string
+	disabledAt     []time.Time
+	// gen[i] increments whenever key i is disabled or re-enabled. A background
+	// /usage refresh captures gen before it starts and SetCredits refuses to
+	// apply a stale generation: without it, a refresh started before Disable
+	// can land after ReenableDue and write the pre-disable balance back, and a
+	// refresh started before ReenableDue can resurrect a key that was just
+	// re-disabled. Either way the pool ends up in a state that only the 24h
+	// daily refresh could correct.
+	gen []uint64
 	// remainingCredits[i] is the last known credit balance for key i. Unknown
 	// until the first refresh; math.MaxInt64 means "unmeasured, assume plenty".
 	remainingCredits []int64
@@ -67,6 +84,9 @@ func NewKeyPool(keys []string) *KeyPool {
 		stats:            make([]keyStat, len(keys)),
 		disabled:         make([]bool, len(keys)),
 		disabledUntil:    make([]time.Time, len(keys)),
+		disabledReason:   make([]string, len(keys)),
+		disabledAt:       make([]time.Time, len(keys)),
+		gen:              make([]uint64, len(keys)),
 		remainingCredits: make([]int64, len(keys)),
 		cooldownUntil:    make([]time.Time, len(keys)),
 		inFlight:         make([]int, len(keys)),
@@ -393,21 +413,59 @@ func (p *KeyPool) PredictedRemaining(index int) int64 {
 func (p *KeyPool) StopThreshold() int64 { return p.stopThreshold }
 
 // SetCredits records a real remainingCredits value from /v2/team/credit-usage.
+//
+// A refresh may only publish the balance it observed: callers that started an
+// async /usage fetch must capture Generation first and pass it back here. A
+// mismatch (the key was disabled or re-enabled while the fetch was in flight)
+// drops the write, because the value belongs to an older state of the key. A
+// disabled key additionally never receives a balance - Disable pins it to 0 so
+// healthz/currentLocked cannot see "disabled but rich".
 func (p *KeyPool) SetCredits(index int, credits int64) {
+	p.SetCreditsIfGeneration(index, credits, p.Generation(index))
+}
+
+// SetCreditsIfGeneration is SetCredits guarded by the generation captured
+// before the fetch started. gen == Generation(index) means the key state did
+// not change in between. The unfenced SetCredits above reads the generation
+// itself, which keeps startup seeding (buildProfiles) and tests working.
+func (p *KeyPool) SetCreditsIfGeneration(index int, credits int64, gen uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if index < 0 || index >= len(p.keys) {
-		return
+		return false
+	}
+	if gen != p.gen[index] || p.disabled[index] {
+		return false
 	}
 	if credits < 0 {
 		credits = 0
 	}
 	p.remainingCredits[index] = credits
+	return true
+}
+
+// Generation returns key index's current state generation. Capture it before
+// an async balance fetch and pass it to SetCreditsIfGeneration.
+func (p *KeyPool) Generation(index int) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.gen) {
+		return 0
+	}
+	return p.gen[index]
 }
 
 // Disable marks a key as credit-exhausted until t. A disabled key is skipped by
 // Current/Advance. Use only for genuine credit exhaustion; never for 429/401/403.
 func (p *KeyPool) Disable(index int, until time.Time) {
+	p.DisableWithReason(index, until, "")
+}
+
+// DisableWithReason is Disable plus the reason surfaced on /status
+// ("credit:432", "credit:fallback_capped", ...). Keeping the reason on the key
+// is what lets an operator tell "capped to 1h for a re-check" apart from
+// "locked until next month" without grepping the logs.
+func (p *KeyPool) DisableWithReason(index int, until time.Time, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if index < 0 || index >= len(p.keys) {
@@ -415,9 +473,12 @@ func (p *KeyPool) Disable(index int, until time.Time) {
 	}
 	p.disabled[index] = true
 	p.disabledUntil[index] = until
-	if p.remainingCredits[index] != math.MaxInt64 {
-		p.remainingCredits[index] = 0
-	}
+	p.disabledReason[index] = reason
+	p.disabledAt[index] = time.Now().UTC()
+	p.gen[index]++
+	// A disabled key never carries a balance: leaving the old value would let
+	// healthz report "rich but unusable" and mask an exhausted pool.
+	p.remainingCredits[index] = 0
 }
 
 // AnyUsable reports whether at least one key can serve a request: non-disabled
@@ -438,18 +499,45 @@ func (p *KeyPool) AnyUsable() bool {
 // instant (fetched from that account's billing period), keys on different
 // billing anniversaries come back online independently.
 func (p *KeyPool) ReenableDue(now time.Time) int {
+	return p.ReenableDueAtMost(now, 0)
+}
+
+// ReenableDueAtMost is ReenableDue with a per-tick cap (max <= 0 = unlimited).
+//
+// Why a cap: every re-enabled key becomes "unmeasured = plenty", so the very
+// next client request measures it (EnsureMeasured) and, if the account is
+// still capped, the 432 triggers two more /usage fetches (OnSwitchReason).
+// Re-enabling a whole pool at once therefore fires up to 3N /usage calls
+// within seconds, and Tavily rate-limits /usage to 10 per 10 minutes (the
+// 2026-08-28 incident). Releasing one key per minute spreads that burst over
+// minutes at the cost of a slower (but still bounded) recovery.
+func (p *KeyPool) ReenableDueAtMost(now time.Time, max int) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := 0
+	// Oldest deadline first, so the per-tick cap cannot starve a key.
+	order := make([]int, 0, len(p.disabled))
 	for i := range p.disabled {
 		if p.disabled[i] && !p.disabledUntil[i].IsZero() && !p.disabledUntil[i].After(now) {
-			p.disabled[i] = false
-			p.disabledUntil[i] = time.Time{}
-			// credits will be corrected by the next refresh; mark unmeasured so
-			// the key is immediately considered usable again.
-			p.remainingCredits[i] = math.MaxInt64
-			n++
+			order = append(order, i)
 		}
+	}
+	sort.Slice(order, func(a, b int) bool {
+		return p.disabledUntil[order[a]].Before(p.disabledUntil[order[b]])
+	})
+	for _, i := range order {
+		if max > 0 && n >= max {
+			break
+		}
+		p.disabled[i] = false
+		p.disabledUntil[i] = time.Time{}
+		p.disabledReason[i] = ""
+		p.disabledAt[i] = time.Time{}
+		p.gen[i]++
+		// credits will be corrected by the next refresh; mark unmeasured so
+		// the key is immediately considered usable again.
+		p.remainingCredits[i] = math.MaxInt64
+		n++
 	}
 	return n
 }
@@ -465,6 +553,7 @@ func (p *KeyPool) Snapshot() PoolSnapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	keys := make([]keySnapshot, len(p.keys))
+	var next time.Time
 	for i, k := range p.keys {
 		ks := keySnapshot{
 			Index:    i,
@@ -474,6 +563,11 @@ func (p *KeyPool) Snapshot() PoolSnapshot {
 		}
 		if p.disabled[i] {
 			ks.DisabledUntil = p.disabledUntil[i]
+			ks.DisabledReason = p.disabledReason[i]
+			ks.DisabledAt = p.disabledAt[i]
+			if !p.disabledUntil[i].IsZero() && (next.IsZero() || p.disabledUntil[i].Before(next)) {
+				next = p.disabledUntil[i]
+			}
 		}
 		rc := p.remainingCredits[i]
 		if rc == math.MaxInt64 {
@@ -483,5 +577,5 @@ func (p *KeyPool) Snapshot() PoolSnapshot {
 		}
 		keys[i] = ks
 	}
-	return PoolSnapshot{PoolSize: len(p.keys), CurrentIndex: p.cursor, Keys: keys}
+	return PoolSnapshot{PoolSize: len(p.keys), CurrentIndex: p.cursor, NextReenable: next, Keys: keys}
 }

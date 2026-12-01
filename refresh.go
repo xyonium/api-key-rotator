@@ -60,10 +60,15 @@ func (r *Refresher) OnSwitch(fromIdx, toIdx int) {
 		return
 	}
 	go func() {
-		if fromIdx >= 0 && fromIdx < len(r.keys) {
+		// Skip keys that are already disabled: DisableWithReason pins their
+		// balance to 0 and SetCreditsIfGeneration refuses the write anyway, so
+		// the fetch would cost a /usage call (Tavily budgets 10 per 10 minutes)
+		// and change nothing. The rotated-off key is disabled in this very
+		// branch of the caller, which is the common case for 432/402.
+		if fromIdx >= 0 && fromIdx < len(r.keys) && !r.disabledNow(fromIdx) {
 			r.refreshOne(fromIdx)
 		}
-		if toIdx >= 0 && toIdx < len(r.keys) && toIdx != fromIdx {
+		if toIdx >= 0 && toIdx < len(r.keys) && toIdx != fromIdx && !r.disabledNow(toIdx) {
 			r.refreshOne(toIdx)
 		}
 	}()
@@ -224,6 +229,18 @@ func (r *Refresher) OnSwitchReason(fromIdx, toIdx, status int) {
 			r.refreshOne(toIdx)
 		}
 	}()
+}
+
+// disabledNow reports whether key idx is currently credit-disabled.
+func (r *Refresher) disabledNow(idx int) bool {
+	if r == nil || r.profile == nil || r.profile.pool == nil {
+		return false
+	}
+	snap := r.profile.pool.Snapshot()
+	if idx < 0 || idx >= len(snap.Keys) {
+		return false
+	}
+	return snap.Keys[idx].Disabled
 }
 
 // balanceMayHaveChanged reports whether a rotation caused by this status could

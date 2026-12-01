@@ -1,7 +1,7 @@
 # Tavily 432 月度锁死 — 设计（Disable 时长与 432 判定）
 
 **Date:** 2026-12-01
-**Status:** Draft (待三模型复核)
+**Status:** Approved (Kimi + Gemini Pro + GLM 三方复核后修订)
 **Repo:** `api-key-rotator`
 **Prior specs:** `2026-07-21-tavily-key-rotation-design.md`, `2026-08-29-exa-key-rotation-design.md`
 
@@ -65,75 +65,75 @@ rotator 侧（`docker logs api-key-rotator`）：
 - 不引入 `include_usage:true` 改写请求体（E7 可行，但它只会让"预测余额"更准，而 `refreshOne` 每次都会被 stale 的 `/usage` 覆盖回 1000，收益抵不过改动面；留作后续）。
 - 不改 OpenWebUI 侧；不改 6 把 key 的池子结构。
 
-## 方案
+## 方案（三方复核后定稿）
 
-### S1（核心）credit-disable 增加上界 + 递进复核
+三个模型分别独立复核，结论一致：**只做 S1，删除 S2/S3**，并额外修两个被 S1 放大的既有 bug。
 
-新增配置 `CreditDisableMaxSec`（默认 `3600`，env `CREDIT_DISABLE_MAX_SEC`，`0` = 关闭上界 = 旧行为）。
+### S1（采纳，核心）上界只作用于 fallback
 
-`disableUntilReset` 计算出的 `reset` 与 `now + CreditDisableMaxSec` 取较早者：
+`disableUntilReset` 区分两种 reset 来源，返回 `(until, source)`：
 
-```go
-until := reset
-if p.CreditDisableMaxSec > 0 {
-    if capT := now.Add(p.CreditDisableMaxSec); capT.Before(until) {
-        until = capT
-    }
-}
-p.pool.Disable(index, until)
-```
+| source | 来源 | 是否封顶 |
+|---|---|---|
+| `period_end` | Firecrawl `billingPeriodEnd` / Apify `monthlyUsageCycle.endAt` | **否**（权威值，改了就会每小时探测真耗尽的 key） |
+| `fallback` | 没人告诉我们，只有 `CREDIT_RESET_DAY` 的猜测 | **是**，`min(guess, now+CREDIT_DISABLE_MAX_SEC)` |
+| `fallback_capped` | 上界生效 | — |
 
-到期由已有的 `resetLoop`（每分钟 `ReenableDue`）把 key 标回 unmeasured 并重新可用。如果额度确实耗尽，下一次请求会再次 432 → 再禁用一小时。代价是每把 key 每小时最多触发 1 次真实上游请求（而不是每次请求都打），满足"禁用而非重试"，同时给出明确上界。
+配置：`CREDIT_DISABLE_MAX_SEC`，默认 `3600`，`0` = 旧行为（回滚开关）；`1..59` 拒绝（`resetLoop` 只有 1 分钟粒度，更小等于每请求重试）。`Profile.CreditDisableMax time.Duration` 由 `buildProfiles` 复制到全部 7 个 profile。
 
-### S2（针对性）重置边界宽限
+### S2（删除）日历宽限
 
-`fallbackReset` 语义修正：若 `now` 落在当月 reset 时刻之后的宽限窗口内（`ResetGraceSec`，默认 `7200`），判定为"刚翻月、上游计数可能未生效"，此时返回 `now + ResetRecheckSec`（默认 `1800`）而不是下个月。
+删掉。理由（Gemini/GLM 各自独立提出）：
+- 押注"上游在 UTC 00:00 后 2h 内恢复"，但事故里 01:12:59Z 的 432 说明滞后 >72 分钟，且美企常见 PST/EST 重置（05–08Z）或注册周年日，日历启发式本身就是猜测；
+- 月末归一化盲区：`resetDay=31`、`now=10-01T00:30` 时 `thisMonth` 算成 10-31，宽限期完全检测不到真实重置（GLM 实测）；
+- 有上界后 S2 每月最多省 30 分钟，却要多 2 个 env + 三态函数 + 校验，收益不抵复杂度。
 
-```go
-// config.go
-func fallbackReset(now time.Time, resetDay int) time.Time   // 保持不变（月度语义）
-func resetWithGrace(now time.Time, resetDay int, grace time.Duration, recheck time.Duration) time.Time
-```
+### S3（删除）432 后查 `/usage` 否决禁用
 
-`resetWithGrace`：
+删掉，且是**危险**的。E3/E4 已证伪前提：`/usage` 计数滞后 ≥20 分钟、70+ 次请求不动。真耗尽时 S3 会看到 `remaining=1000 ≥ stop` → 永不禁用 → 每个客户端请求把 6 把 key 各打一次 432，直接违反"真耗尽禁用而非重试"。Kimi 进一步指出：Tavily 无并发 slot 限制，`currentLocked` 的 tier-2（忽略 cooldown）会在同一请求内反复选中刚 432 的 key，直到 `MaxPasses × key 数` 耗尽。另外把 `fetchTavilyUsage`（最多 4×5s + 3.5s 退避）放进请求路径会加最多 23.5s 延迟。
 
-```
-thisMonth := time.Date(y, m, resetDay, 0,0,0,0, UTC)
-if now.Before(thisMonth)                     → thisMonth           （本月还没到）
-if now.Sub(thisMonth) <= grace               → now + recheck       （刚过界，短复核）
-                                              → thisMonth + 1 month （确实过了很久，下个月）
-```
+### S4（新增，复核发现）代际保护
 
-`disableUntilReset` 改用 `resetWithGrace`，S1 的上界仍然叠加（两者取早）。
+`Disable` 当年把 credits 写 0，后台 `refreshOne` 写 1000，两者无同步。Gemini 指出在 S1 的每小时复核下这会形成两种僵尸态：
+- `disabled=true && credits=1000`：`/healthz` 报健康，实际每请求 432；
+- `ReenableDue` 之后被在途旧刷新写回 0：`disabled=false && credits=0`，直到 24h 的 daily refresh 才自愈。
 
-### S3（可选复核）432 先看 `/usage`
+修法：`KeyPool.gen []uint64`，`Disable/DisableWithReason/ReenableDue*` 自增；异步刷新在 fetch **前**捕获 `Generation(i)`，用 `SetCreditsIfGeneration` 发布，代际不符或 key 已禁用则丢弃。保留无围栏的 `SetCredits` 供启动播种与测试。
 
-在 `isCreditExhausted` 判定为 true 之后、`disableUntilReset` 之前，对 tavily 额外做一次 `/usage`（受 E6 限流约束）：
-- 若 `remaining >= stopThreshold` → 判定为滞后拒绝：**不禁用**，只按 rotate 处理（30s cooldown），并 warn 一条 `credit rejection contradicted by /usage`；
-- 若 `/usage` 拿不到（429/网络）或 `remaining < stopThreshold` → 走 S1+S2 的禁用路径。
+### S5（新增，复核发现）canary 重放开
 
-这一条能把"边界误判"直接消灭在源头，但会多一次 `/usage` 调用。考虑到 E6 的 60s 限流，只在 432/433 时触发（`OnSwitchReason` 已经是这个门控），量级可控。
-
-> 三模型复核点：S3 是否应与 S1+S2 同时上，还是先只上 S1+S2（更小改动、无额外 api 调用）观察。
+`ReenableDue` 一次性放开全部到期 key，每把会触发 `EnsureMeasured`（1 次 `/usage`）+ 432 后 `OnSwitchReason` 的 2 次，6 把 ≈ 18 次，必撞 Tavily 的 10 次/10 分钟限流（2026-08-28 事故同型）。改为 `ReenableDueAtMost(now, 1)`：每 tick 只放最老的一把；同时 `OnSwitchReason` 跳过已禁用的 key（其 credits 已被 pin 到 0、写入也会被代际拒绝，刷新纯属浪费）。
 
 ## 影响面
 
 | 文件 | 改动 |
 |---|---|
-| `config.go` | `CreditDisableMaxSec`、`ResetGraceSec`、`ResetRecheckSec` 解析 + 校验；`resetWithGrace` |
-| `creditusage.go` | `disableUntilReset` 用 `resetWithGrace` + 上界；S3 的 `/usage` 复核 |
-| `proxy.go` | S3 命中"矛盾"时的 rotate 分支（不禁用） |
-| 测试 | 新增：边界 432 不跨月；真实耗尽按上界复核；`resetWithGrace` 三态；S3 两种结果 |
+| `config.go` | `CreditDisableMaxSec` / `CreditDisableMax` 字段 + env 解析与校验（`0` 或 `>=60`） |
+| `profile.go` | `Profile.CreditDisableMax`；`buildProfiles` 7 处复制 |
+| `creditusage.go` | `disableUntilReset` 返回 `(until, source)`，上界只封 fallback；`refreshKey` 代际捕获 + `SetCreditsIfGeneration` |
+| `keys.go` | `gen` / `disabledReason` / `disabledAt`；`DisableWithReason`、`Generation`、`SetCreditsIfGeneration`、`ReenableDueAtMost`；`Snapshot` 增加 `disabledReason`/`disabledAt`/`nextReenable` |
+| `refresh.go` | `OnSwitchReason` 跳过已禁用 key；`disabledNow` 辅助 |
+| `proxy.go` | `key credit-disabled` 日志加 `until`/`source`/`exhausted`；503 带 `nextReenable` 与 `Retry-After` |
+| `main.go` | `resetLoop` 用 canary；启动日志加 `creditDisableMaxSec` |
+| 测试 | 新增 `disable_cap_test.go`（7 个用例）；修 `TestApifyDisable_UsesBillingPeriodEnd` 时间炸弹 + `TestLoadConfig_defaults` |
+| CI | 新增 `test` job（`go vet` + `go test` + 针对性 `-race`），`build` 依赖它 |
+| 文档 | README env 表与 Credit disabling 段落、CLAUDE.md 设计决策 |
 
-## 兼容性
+## 验证结果
 
-- 三个新 env 都有默认值，行为变化只发生在"本次 reset 计算结果是远期"的场景（正是要修的 bug）。
-- 断言旧行为的既有测试需要机械更新（若它们依赖"锁到重置日"）。
-- 基线已有一个**与本次无关的既有失败**：`TestApifyDisable_UsesBillingPeriodEnd`（fake 的 `monthlyUsageCycle.endAt = 2026-10-15` 已过期，`disableUntilReset` 拒收过去的时间戳 → 回落到 2027-01-01）。属时间炸弹，需一并修（把 fake 的 endAt 改成相对 now 的未来时间），否则 CI 不可能绿。
+```
+go vet ./...            → 干净
+go test -count=1 ./...  → ok  api-key-rotator
+go test -race -run 'TestKeyPool|TestReenableDue|TestDisableUntilReset|TestRotator_Tavily432' ./... → ok
+go build                → ok
+```
 
-## 待复核问题
+事故回归用例 `TestDisableUntilReset_IncidentBoundary432` 用日志里的真实时刻
+`2026-12-01T01:12:59Z` 断言：`Max=0` → `2027-01-01`（复现 bug），`Max=1h` →
+`02:12:59Z`。`TestRotator_Tavily432BoundaryNotMonthLocked` 端到端确认 503 带
+`Retry-After`、`DisabledReason=credit:fallback_capped`、到期后 canary 逐把恢复。
 
-1. S1 的上界默认值（3600s）是否合适？会不会让"真耗尽"的 key 每小时白打一次上游、反而触发 Tavily 的 429？
-2. S2 的宽限窗口 2h / 复核 30min 是否合理？
-3. S3 是否该上（多一次 `/usage` vs. 直接消灭误判）？
-4. 是否应把"上界"做成 provider 可配（tavily 一小时后复核、firecrawl 用真实 billingPeriodEnd 就不需要上界）？
+## 遗留（本次不做，已记录）
+
+- 真耗尽 + 并发时仍可能出现"每小时一轮同步脉冲"（Kimi 指出：无 per-key 单探针租约，并发请求可在首个 432 返回前同时选中同一 key）。要彻底解决需要 `probePending` 状态机，超出本次补丁范围。
+- `ReenableDue` 对 exa 未重新播种 `BudgetMicro`，重放开后 `Decrement` 失效（既有问题，S1 使其从每月一次变为每小时一次，建议下一轮修）。

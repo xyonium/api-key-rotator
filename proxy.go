@@ -247,10 +247,15 @@ func (r *rotator) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			kind := rejectKind(res.status)
 			p.pool.RecordRejection(res.idx, kind)
 			r.log.info("rotating key", "profile", p.Name, "from", res.idx, "reason", "status "+strconv.Itoa(res.status), "masked", maskKey(res.key))
-			// Genuine credit exhaustion disables the key until its billing reset.
+			// Genuine credit exhaustion disables the key. The deadline is either
+			// the provider's real billing reset (authoritative) or a CAPPED
+			// guess - log which, because "until reset" alone hid a month-long
+			// lock in the 2026-12-01 incident.
 			if p.isCreditExhausted(res.status, res.body) {
-				disableUntilReset(p, r.client, res.idx, res.key, time.Now().UTC(), r.log)
-				r.log.warn("key credit-disabled until reset", "profile", p.Name, "key", res.idx, "masked", maskKey(res.key))
+				until, source := disableUntilReset(p, r.client, res.idx, res.key, time.Now().UTC(), r.log)
+				r.log.warn("key credit-disabled", "profile", p.Name, "key", res.idx, "masked", maskKey(res.key),
+					"status", res.status, "until", until.UTC().Format(time.RFC3339), "source", source,
+					"exhausted", p.pool.Snapshot().Keys[res.idx].Stats.Exhausted)
 			}
 			prev := res.idx
 			p.pool.AdvanceAfter(res.header)
@@ -288,8 +293,28 @@ func (r *rotator) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// If every key is credit-exhausted, return 503 with a clear message.
 	if idx, _ := p.pool.Current(); idx < 0 {
 		accStatus = http.StatusServiceUnavailable
-		r.log.warn("503: no usable key, all credit-exhausted", "profile", p.Name, "keys", p.pool.Snapshot().Keys)
-		http.Error(w, `{"success":false,"error":"all keys credit-exhausted until billing reset","profile":"`+p.Name+`"}`, http.StatusServiceUnavailable)
+		snap := p.pool.Snapshot()
+		r.log.warn("503: no usable key, all credit-exhausted", "profile", p.Name, "nextReenable", snap.NextReenable, "keys", snap.Keys)
+		// Tell the caller when the pool comes back instead of making it poll
+		// blindly; Retry-After is clamped to a minute so a month-long (legacy)
+		// or capped window both produce a sane hint.
+		if !snap.NextReenable.IsZero() {
+			if d := time.Until(snap.NextReenable); d > 0 {
+				secs := int(d.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				if secs > 60 {
+					secs = 60
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+			}
+		}
+		next := "unknown"
+		if !snap.NextReenable.IsZero() {
+			next = snap.NextReenable.UTC().Format(time.RFC3339)
+		}
+		http.Error(w, `{"success":false,"error":"all keys credit-exhausted (next re-check at `+next+`)","profile":"`+p.Name+`","nextReenable":"`+next+`"}`, http.StatusServiceUnavailable)
 		return
 	}
 

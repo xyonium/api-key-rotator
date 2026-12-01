@@ -61,6 +61,7 @@ to keep old callers working while they migrate. Flip
 | `MAX_BODY_BYTES` | `16777216` (16 MiB) | Cap on a buffered response body. Above it, forwarded untouched. `0` = no cap. |
 | `PROXY_BASE_URL` | (from `Host` header) | Base used when rewriting `next` URLs. |
 | `CREDIT_RESET_DAY` | `1` | Fallback day-of-month (1-31, UTC) when a key's billing reset can't be auto-detected. See "Credit disabling" below. |
+| `CREDIT_DISABLE_MAX_SEC` | `3600` | Upper bound on a **guessed** (fallback) disable window; `0` = legacy "trust the guessed reset day". Real provider billing-period ends are never capped. Min `60`. See "Credit disabling" below. |
 | `LOW_CREDIT_THRESHOLD` | `10` | Switch off a key (rotate to the next) when its predicted `remainingCredits` drops to/below this. |
 | `STOP_CREDIT_THRESHOLD` | `2` | Stop accepting requests when every key is below this. Must be <= `LOW_CREDIT_THRESHOLD`. |
 | `CREDIT_REFRESH_INTERVAL` | `300` | Seconds; minimum interval between credit refreshes of a low-balance key. See "Credit-aware selection". |
@@ -189,7 +190,15 @@ and risk account flags).
   account and resets on **that account's billing anniversary**, which is often
   a different day per key - not a universal date.
 - If the credit-usage call fails, the key is disabled until the next
-  occurrence of `CREDIT_RESET_DAY` (UTC) as a fallback.
+  occurrence of `CREDIT_RESET_DAY` (UTC) as a **fallback - a guess**.
+- **A guess is never trusted for more than `CREDIT_DISABLE_MAX_SEC`** (default
+  1h, `0` = legacy). Only the fallback path is capped; a real
+  `billingPeriodEnd` is authoritative and stays untouched. Without this cap,
+  a 432/402 arriving shortly after the monthly reset computes "next month" and
+  writes the key off for ~30 days: on 2026-12-01 a reset-boundary 432 locked
+  the entire Tavily pool until 2027-01-01 while every key was serving 200s.
+  A genuinely exhausted key simply gets rejected again when the cap expires,
+  so the cost is one real request per key per window instead of an outage.
 - **429 (rate limit)** and **401 (auth)** rotate but do NOT disable -
   they are transient or account-global, and disabling on them would take a
   good key offline. **403** is retried with backoff, never disabled.
@@ -237,9 +246,14 @@ Tavily. Requests whose path starts with `TAVILY_ROUTE_PREFIX` (default
   and `account.paygo_usage` / `paygo_limit`. Effective remaining
   credits = min over layers of (limit - usage), skipping any layer whose
   limit <= 0 (unlimited/unmeasured). If all layers are unlimited the key
-  stays unmeasured. Tavily returns no billing-period end, so a disabled key
-  re-enables at the `CREDIT_RESET_DAY` fallback, same as the Firecrawl
-  fallback path.
+  stays unmeasured. Tavily returns no billing-period end (`/usage` has no
+  period field, and `/account`, `/billing`, `/plan`, `/v2/team/credit-usage`
+  are all 404), so a disabled key re-enables at the `CREDIT_RESET_DAY`
+  fallback - which is **capped by `CREDIT_DISABLE_MAX_SEC`** (default 1h)
+  because that instant is a guess, not provider truth. Note the counters
+  returned by `/usage` are **not real-time** (observed lagging >20 minutes
+  after a burst, and still showing `plan_usage: 0` while a real 432 was being
+  returned), so they can never be used to veto a 432.
 - **Credit thresholds**: `TAVILY_LOW_CREDIT_THRESHOLD` and
   `TAVILY_STOP_CREDIT_THRESHOLD` mirror the Firecrawl thresholds but
   apply to the Tavily pool independently.
